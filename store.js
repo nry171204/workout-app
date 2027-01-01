@@ -106,11 +106,25 @@ const isOldSample = t => {
     t.items.every((i, n) => i.exerciseId === ids[n] && i.sets === 3 && !i.max);
 };
 
-/** 開始日から数えた週（1から）。開始日が未設定か未来なら1週目とする。 */
+export function setStart(state, day, now = new Date()) {
+  // 設定した時点までの週は、アプリに記録がなくても行っていたものとして数える
+  Object.assign(state.program, { start: day, since: dayText(now) });
+}
+
+/**
+ * 何週目か（1から）。開始日から7日ごとに区切り、トレーニングした週だけを数える。
+ * 休んだ週の分は進まない。開始日が未設定か未来なら1週目とする。
+ */
 export function weekOf(state, at = new Date()) {
-  if (!state.program.start) return 1;
-  const [y, m, d] = state.program.start.split('-').map(Number);
-  return Math.max(1, Math.floor(Math.round((localDay(at) - new Date(y, m - 1, d)) / 86400000) / 7) + 1);
+  const { start, since } = state.program;
+  if (!start) return 1;
+  const toDate = day => { const [y, m, d] = day.split('-').map(Number); return new Date(y, m - 1, d); };
+  const block = d => Math.floor(Math.round((localDay(d) - toDate(start)) / 86400000) / 7);
+  const credited = since ? block(toDate(since)) : 0;
+  const trained = new Set(state.workouts.map(w => block(new Date(w.startedAt))));
+  let week = 1;
+  for (let b = 0; b < block(at); b++) if (b < credited || trained.has(b)) week++;
+  return week;
 }
 
 /** その週に行う内容。行わない種目ならnull。 */
@@ -137,25 +151,69 @@ const neededLeft = week => (week <= 2 ? 3 : 2);
 export const isGraded = (state, entry) =>
   !findExercise(state, entry.exerciseId).bw && !!entry.target?.max;
 
+const round2 = n => Math.round(n * 100) / 100;
+export const mainSets = entry => entry.sets.filter(s => !s.warm);
+
 /**
- * 前回の記録から次の重さを決める。判断できる情報がなければnull。
- * まず同じ重さで回数を増やし、全セットが上限に届いて余力もあれば、刻み1つ分上げる。
+ * 前回の記録から次の重さを決める。判断できる情報がなければnull。準備セットは見ない。
+ * - keep: まず同じ重さで回数を増やす
+ * - up: 全セットが回数の上限に届き、余力もあれば、刻み1つ分上げる
+ * - down: 半分を超えるセットが下限に届かなければ、届きそうな重さまで下げる
+ * deltaは増減、weightは次の重さ、fromは前回の重さ。刻みが未設定ならdeltaとweightはnull。
+ * セットごとに重さが違えば、weightとfromはnull。
  */
 export function advise(entry, step) {
   const t = entry?.target;
-  if (!t?.max || !entry.sets.length) return null;
-  const first = entry.sets[0].weight;
-  const weight = entry.sets.every(s => s.weight === first) ? first : null; // セットごとに違えばnull
-  const keep = reason => ({ kind: 'keep', weight, reason });
-  if (entry.sets.length < t.sets || entry.sets.some(s => s.reps < t.max)) return keep('reps');
+  const sets = entry ? mainSets(entry) : [];
+  if (!t?.max || !sets.length) return null;
+  const from = sets.every(s => s.weight === sets[0].weight) ? sets[0].weight : null;
+  const keep = reason => ({ kind: 'keep', from, weight: from, delta: 0, reason });
+  const move = (kind, delta) => ({ kind, from, delta, weight: from === null || delta === null ? null : round2(from + delta) });
+
+  if (sets.filter(s => s.reps < t.min).length * 2 > sets.length) {
+    if (!step) return move('down', null);
+    const steps = stepsDown(sets, entry.left ?? 0, t, step);
+    return steps ? move('down', -round2(steps * step)) : keep('floor');
+  }
+  if (sets.length < t.sets || sets.some(s => s.reps < t.max)) return keep('reps');
   if (entry.left === undefined || entry.left === null) return keep('unknown');
   if (entry.left < neededLeft(t.week)) return keep('hard');
-  return { kind: 'up', step, weight: weight === null ? null : Math.round((weight + step) * 100) / 100 };
+  return move('up', step);
+}
+
+/** 余力を残して下限の回数ができる重さまで、刻みいくつ分下げるか。Epleyの推定式 1RM = 重さ×(1+回数/30) を使う。 */
+function stepsDown(sets, left, target, step) {
+  const mean = key => sets.reduce((sum, s) => sum + s[key], 0) / sets.length;
+  const weight = mean('weight');
+  const goal = weight * (1 + (mean('reps') + left) / 30) / (1 + (target.min + neededLeft(target.week)) / 30);
+  const wanted = Math.max(1, Math.ceil((weight - goal) / step - 1e-9));
+  const possible = Math.ceil(Math.min(...sets.map(s => s.weight)) / step) - 1; // 0kg以下にはしない
+  return Math.max(0, Math.min(wanted, possible));
+}
+
+/**
+ * 記録中の種目について、前回の記録(prev)、次の重さ(advice)、空欄を補う候補(plan)を返す。
+ * 重さを変える案に従う間(follow)は、planの重さを案に置き換える。回数は決めつけない。
+ */
+export function basis(state, entry) {
+  const prev = previous(state, entry.exerciseId);
+  const advice = isGraded(state, entry) ? advise(prev, stepOf(state, entry.exerciseId)) : null;
+  if (!prev || !advice || advice.kind === 'keep' || !entry.follow) return { prev, advice, plan: prev };
+  const sets = prev.sets.map(s => (s.warm ? s : {
+    weight: advice.delta === null ? null : Math.max(0, round2(s.weight + advice.delta)), reps: null, last: s,
+  }));
+  return { prev, advice, plan: { ...prev, sets } };
+}
+
+/** 案に従うか、前回の重さでやるかを切り替える。済んだセットはそのまま。 */
+export function setFollow(entry, follow) {
+  entry.follow = follow;
+  for (const s of mainSets(entry)) if (!s.done) Object.assign(s, { weight: '', reps: '', auto: false });
 }
 
 /** 余力をまだ聞いていない、全セット完了した種目。過去の記録の編集中は聞かない。 */
 export const pendingLeft = state => (state.active.editingId ? undefined : state.active.entries.find(e =>
-  e.sets.every(s => s.done) && isGraded(state, e) && e.left === null && !e.skipped));
+  e.sets.every(s => s.done) && mainSets(e).length > 0 && isGraded(state, e) && e.left === null && !e.skipped));
 
 export function initialState() {
   return {
@@ -164,12 +222,14 @@ export function initialState() {
     templates: programTemplates([]),
     workouts: [],
     active: null,
-    steps: {}, // 種目ごとの重量の刻み。未設定ならDEFAULT_STEP
+    steps: {}, // 種目ごとに変えた重量の刻み
+    dbStep: null, // ダンベル共通の刻み。ジムで違うので、設定されるまで決めつけない
     lastExportAt: null,
     keepAwake: false, // 記録中に画面を消さない
     // start: 4日メニューの開始日（YYYY-MM-DD）。program自体がなければ、メニューを未追加の旧データ
     // samplesRemoved: 初版の例を外し終えたか
-    program: { start: null, samplesRemoved: true },
+    // since: 開始日を設定した日。それより前の週は、記録がなくても数える
+    program: { start: null, since: null, samplesRemoved: true },
   };
 }
 
@@ -204,23 +264,33 @@ export function previous(state, exerciseId) {
 }
 
 /**
- * 空欄のときに使う値。前回の同じセット、なければ今回の一つ前のセット。
- * 一つ前のセットの回数が決まっていなければ、repsはnull。
+ * 空欄のときに使う値。前回の同じ番目のセット、なければ今回の一つ前のセット。
+ * 準備セットと本番のセットは別々に数える。回数が決まらなければrepsはnull。
+ * planは前回の記録か、次の重さに置き換えた案（basis）。案のセットは元の値をlastに持つ。
  */
-export function suggestion(entry, i, prev) {
-  if (prev?.sets[i]) return prev.sets[i];
-  if (i === 0) return null;
-  const before = entry.sets[i - 1];
-  const s = suggestion(entry, i - 1, prev);
+export function suggestion(entry, i, plan) {
+  const set = entry.sets[i];
+  const alike = s => !!s.warm === !!set.warm;
+  const group = entry.sets.filter(alike);
+  const n = group.indexOf(set);
+  const past = plan?.sets.filter(alike)[n];
+  if (past && past.weight !== null) return past;
+  if (n === 0 || set.warm) return past ?? null;
+  const before = group[n - 1];
+  const s = suggestion(entry, entry.sets.indexOf(before), plan);
   const weight = parseNum(before.weight) ?? s?.weight;
+  if (!validWeight(weight)) return past ?? null;
+  if (past) return { weight, reps: null, last: past.last };
   const reps = parseNum(before.reps) ?? repsHint(before, s);
-  return validWeight(weight) ? { weight, reps: validReps(reps) ? reps : null } : null;
+  return { weight, reps: validReps(reps) ? reps : null };
 }
 
-/** 空欄の回数を補う値。重さを変えたときは前回と同じ回数とは限らないので、補わない。 */
+/** 空欄の回数を補う値。前回と重さが違うときは同じ回数とは限らないので、補わない。 */
 export function repsHint(set, suggested) {
-  const weight = parseNum(set.weight) ?? suggested?.weight;
-  return suggested && weight === suggested.weight ? suggested.reps : null;
+  if (!suggested) return null;
+  const weight = parseNum(set.weight) ?? suggested.weight;
+  if (suggested.last && weight === suggested.last.weight) return suggested.last.reps;
+  return weight === suggested.weight ? suggested.reps : null;
 }
 
 /** 入力と候補から確定値を出す。足りなければ { error, field }。 */
@@ -230,7 +300,7 @@ export function resolveSet(set, suggested, bw) {
   if (weight === null) return { error: '重量を入力してください', field: 'weight' };
   if (!validWeight(weight)) return { error: '重量は0〜2000の数字で入力してください', field: 'weight' };
   if (reps === null) {
-    const changed = suggested && weight !== suggested.weight;
+    const changed = suggested && weight !== (suggested.last ?? suggested).weight;
     return { error: changed ? '重さを変えたので、回数を入力してください' : '回数を入力してください', field: 'reps', weight };
   }
   if (!validReps(reps)) return { error: '回数は1以上の整数で入力してください', field: 'reps', weight };
@@ -251,24 +321,29 @@ export function typeInto(set, field, text) {
 
 /** 回数を1タップで選ぶための5つの候補。目標の上限まで、目標がなければ前回の2回上まで。 */
 export function repChoices(target, before) {
-  const top = target?.max ?? (before ? before.reps + 2 : null);
+  const top = target?.max ?? (before?.reps ? before.reps + 2 : null);
   if (!top) return null;
   const last = Math.max(5, top);
   return [4, 3, 2, 1, 0].map(n => last - n);
 }
 
-export const stepOf = (state, exerciseId) => state.steps[exerciseId] ?? DEFAULT_STEP;
+const DUMBBELLS = new Set(['bulgarian', 'goblet', 'side-raise', 'rear-raise', 'hammer']);
+export const isDumbbell = ex => DUMBBELLS.has(ex.id) || ex.name.includes('ダンベル');
 
-/** 完了していないセットの重量をまとめて増減する。空欄なら候補の値を起点にする。 */
-export function shiftWeights(entry, prev, delta) {
+/** 重量の刻み。種目ごとの設定、ダンベル共通の設定の順に見る。ダンベルで未設定ならnull。 */
+export const stepOf = (state, exerciseId) => state.steps[exerciseId] ??
+  (isDumbbell(findExercise(state, exerciseId)) ? state.dbStep : DEFAULT_STEP);
+
+/** 完了していない本番セットの重量をまとめて増減する。空欄なら候補の値を起点にする。 */
+export function shiftWeights(entry, plan, delta) {
   // 空欄のセットは直前のセットを候補にするため、先に全セットの起点を求めてから書き換える
   const bases = entry.sets.map((set, i) => {
     const typed = parseNum(set.weight);
-    return validWeight(typed) ? typed : suggestion(entry, i, prev)?.weight ?? 0;
+    return validWeight(typed) ? typed : suggestion(entry, i, plan)?.weight ?? 0;
   });
   entry.sets.forEach((set, i) => {
-    if (set.done) return;
-    const next = Math.round(Math.min(2000, Math.max(0, bases[i] + delta)) * 100) / 100;
+    if (set.done || set.warm) return;
+    const next = round2(Math.min(2000, Math.max(0, bases[i] + delta)));
     if (next === bases[i]) return;
     set.weight = String(next);
     if (set.auto) Object.assign(set, { reps: '', auto: false });
@@ -283,12 +358,27 @@ export function backupDue(state, now = new Date()) {
   return now - new Date(last ?? state.workouts.at(-1).startedAt) >= BACKUP_DAYS * 86400000;
 }
 
-const blankSets = n => Array.from({ length: n }, () => ({ weight: '', reps: '', done: false, auto: false }));
+// auto: 空欄のまま完了し、回数を自動で補った。warm: 準備セット
+export const blankSet = (warm = false) => ({ weight: '', reps: '', done: false, auto: false, warm });
+
+/** 準備セットを、いまある準備セットの後（本番の前）に入れる。 */
+export function addWarm(entry) {
+  const first = entry.sets.findIndex(s => !s.warm);
+  entry.sets.splice(first < 0 ? entry.sets.length : first, 0, blankSet(true));
+}
+
+/** 本番に入ったら、やらなかった準備セットは残さない。 */
+export function dropSkippedWarm(entry) {
+  entry.sets = entry.sets.filter(s => s.done || !s.warm);
+}
 
 export function addEntry(state, exerciseId, sets, target = null) {
   if (state.active.entries.some(e => e.exerciseId === exerciseId)) return false;
-  const n = sets ?? previous(state, exerciseId)?.sets.length ?? 3;
-  state.active.entries.push({ exerciseId, sets: blankSets(n), target, left: null, skipped: false });
+  const last = previous(state, exerciseId);
+  const n = sets ?? ((last && mainSets(last).length) || 3);
+  state.active.entries.push({
+    exerciseId, sets: Array.from({ length: n }, () => blankSet()), target, left: null, skipped: false, follow: true,
+  });
   return true;
 }
 
@@ -309,8 +399,8 @@ export function editWorkout(state, id) {
     editingId: w.id, templateId: w.templateId ?? null, name: w.name, startedAt: w.startedAt,
     entries: w.entries.map(e => ({
       exerciseId: e.exerciseId,
-      sets: e.sets.map(s => ({ weight: String(s.weight), reps: String(s.reps), done: true, auto: false })),
-      target: e.target ?? null, left: e.left ?? null, skipped: false,
+      sets: e.sets.map(s => ({ weight: String(s.weight), reps: String(s.reps), done: true, auto: false, warm: !!s.warm })),
+      target: e.target ?? null, left: e.left ?? null, skipped: false, follow: false,
     })),
   };
 }
@@ -327,7 +417,7 @@ export function finishWorkout(state) {
     .map(e => ({
       exerciseId: e.exerciseId,
       sets: e.sets.filter(s => s.done)
-        .map(s => ({ weight: parseNum(s.weight), reps: parseNum(s.reps) })),
+        .map(s => ({ weight: parseNum(s.weight), reps: parseNum(s.reps), ...(s.warm && { warm: true }) })),
       ...(e.target && { target: e.target }),
       ...(e.left !== null && e.left !== undefined && { left: e.left }),
     }))
@@ -348,12 +438,12 @@ export const isExerciseUsed = (state, id) =>
 export const formatSet = ({ weight, reps }, bw) =>
   bw ? `${weight ? `+${weight}kg` : '自重'}×${reps}` : `${weight}kg×${reps}`;
 
-/** 同じ重量が続くセットは回数だけを並べる。例: 60kg×10・8　65kg×5 */
+/** 同じ重量が続くセットは回数だけを並べる。例: 準備20kg×5　60kg×10・8　65kg×5 */
 export function formatSets(sets, bw) {
   const groups = [];
   sets.forEach((s, i) => {
-    if (i && sets[i - 1].weight === s.weight) groups[groups.length - 1] += `・${s.reps}`;
-    else groups.push(formatSet(s, bw));
+    if (i && sets[i - 1].weight === s.weight && !sets[i - 1].warm === !s.warm) groups[groups.length - 1] += `・${s.reps}`;
+    else groups.push((s.warm ? '準備' : '') + formatSet(s, bw));
   });
   return groups.join('　');
 }
@@ -367,8 +457,8 @@ export function nextSet(active, exerciseId) {
 
 /** セットを終えたあとに開く種目。交互に行う組なら相手へ、残りがあれば同じ種目、なければ次へ。 */
 export function entryAfter(active, entry) {
-  const done = e => e.sets.filter(s => s.done).length;
-  const open = e => done(e) < e.sets.length;
+  const done = e => mainSets(e).filter(s => s.done).length;
+  const open = e => e.sets.some(s => !s.done);
   const leader = active.entries.find(e => e.target?.pair === entry.exerciseId);
   const partner = leader ?? active.entries.find(e => e.exerciseId === entry.target?.pair);
   if (partner && open(partner) && (leader ? done(partner) <= done(entry) : done(partner) < done(entry))) return partner;
@@ -492,7 +582,7 @@ export function validate(data) {
     return {
       id: w.id, ...copyTemplateId(w), name: w.name, startedAt: w.startedAt, entries: entriesOf(w, s => {
         need(s && validWeight(s.weight) && validReps(s.reps), '重量・回数');
-        return { weight: s.weight, reps: s.reps };
+        return { weight: s.weight, reps: s.reps, ...(s.warm === true && { warm: true }) };
       }, (target, left) => ({ ...(target && { target }), ...(left !== null && { left }) })),
     };
   }).sort((x, y) => (x.startedAt < y.startedAt ? 1 : -1));
@@ -505,8 +595,12 @@ export function validate(data) {
     entries: entriesOf(a, s => {
       need(s && str(s.weight) && str(s.reps), '入力中のセット');
       const done = !!s.done && validWeight(parseNum(s.weight)) && validReps(parseNum(s.reps));
-      return { weight: s.weight, reps: s.reps, done, auto: !!s.auto };
-    }, (target, left, e) => ({ target, left, skipped: !!e.skipped })),
+      return { weight: s.weight, reps: s.reps, done, auto: !!s.auto, warm: !!s.warm };
+    }, (target, left, e) => ({
+      target, left, skipped: !!e.skipped,
+      // 更新の途中で候補の重さが変わらないよう、進行中の種目では案に切り替えない
+      follow: typeof e.follow === 'boolean' ? e.follow : !e.sets.some(s => s?.done),
+    })),
   }) : null;
 
   // 後から加えた項目。古いデータにはなく、欠けても記録には影響しないので、不正なら初期値に戻す
@@ -516,8 +610,15 @@ export function validate(data) {
   // 4日メニューを入れる前のデータには、一度だけ先頭に足す。消したあとに戻ってこないよう、有無はprogramで判断する
   if (!data.program) templates.unshift(...programTemplates(custom));
   const start = data.program?.start;
-  const program = { start: isDay(start) ? start : null, samplesRemoved: true };
+  const since = data.program?.since;
+  const program = {
+    start: isDay(start) ? start : null,
+    // sinceのない旧データは、書き出した日（なければ今日）までの週を数えておく
+    since: isDay(since) ? since : isDay(start) ? dayText(new Date(lastExportAt ?? Date.now())) : null,
+    samplesRemoved: true,
+  };
   // 例を外すのも一度だけ。あとから同じ内容で作ったメニューは残す
   const kept = data.program?.samplesRemoved ? templates : templates.filter(t => !isOldSample(t));
-  return { version: 1, custom, templates: kept, workouts, active, steps, lastExportAt, program, keepAwake: !!data.keepAwake };
+  return { version: 1, custom, templates: kept, workouts, active, steps, lastExportAt, program, keepAwake: !!data.keepAwake,
+    dbStep: STEPS.includes(data.dbStep) ? data.dbStep : null };
 }

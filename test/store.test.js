@@ -242,17 +242,51 @@ test('4日メニュー: 5週目から', () => {
   assert.equal(S.planFor(s.templates[3].items[0], 5).target.note, '床から約22cmで開始');
 });
 
-test('週は開始日から7日ごとに進む。未設定と開始前は1週目', () => {
+/** n週続けたことにする（開始日は2027-01-04の月曜）。 */
+const trainedWeeks = (s, ...weeks) => {
+  S.setStart(s, '2027-01-04', new Date(2027, 0, 4));
+  s.workouts = weeks.map(n => workout(`t${n}`, new Date(2027, 0, 4 + (n - 1) * 7, 9).toISOString(), 'calf', [20, 10])).reverse();
+  return s;
+};
+
+test('週: 毎週続ければ7日ごとに進む。未設定と開始前は1週目', () => {
   const s = S.initialState();
   assert.equal(S.weekOf(s, new Date(2030, 0, 1)), 1);
-  s.program.start = '2027-01-06';
+  trainedWeeks(s, 1, 2, 3, 4);
   const on = (m, d, h = 12) => S.weekOf(s, new Date(2027, m - 1, d, h));
-  assert.deepEqual([on(1, 1), on(1, 6, 0), on(1, 12, 23), on(1, 13, 0), on(2, 2, 23), on(2, 3, 0)], [1, 1, 1, 2, 4, 5]);
+  assert.deepEqual([on(1, 1), on(1, 4, 0), on(1, 10, 23), on(1, 11, 0), on(1, 31, 23), on(2, 1, 0)], [1, 1, 1, 2, 4, 5]);
+});
+
+test('週: 休んだ週の分は進まない', () => {
+  const week = (...weeks) => S.weekOf(trainedWeeks(S.initialState(), ...weeks), new Date(2027, 1, 1)); // 暦では5週目
+  assert.equal(week(), 1, '一度も行っていない');
+  assert.equal(week(1), 2);
+  assert.equal(week(1, 3), 3);
+  assert.equal(week(1, 2, 3, 4), 5);
+});
+
+test('週: 開始日を過去にすると、設定した日までの週は数える', () => {
+  const s = S.initialState();
+  S.setStart(s, '2027-01-04', new Date(2027, 0, 20)); // 3週目に設定
+  assert.equal(S.weekOf(s, new Date(2027, 0, 20)), 3);
+  assert.equal(S.weekOf(s, new Date(2027, 1, 24)), 3, 'その後休めば進まない');
+  s.workouts = [workout('a', new Date(2027, 0, 21).toISOString(), 'calf', [20, 10])];
+  assert.equal(S.weekOf(s, new Date(2027, 1, 24)), 4);
+});
+
+test('週: 設定日のない旧データは、書き出した日までを数える', () => {
+  const s = S.initialState();
+  s.program = { start: '2027-01-04', samplesRemoved: true };
+  s.lastExportAt = new Date(2027, 0, 12, 9).toISOString();
+  const back = S.validate(s);
+  assert.equal(back.program.since, '2027-01-12');
+  assert.equal(S.weekOf(back, new Date(2027, 2, 1)), 2);
+  assert.deepEqual(S.validate(JSON.parse(JSON.stringify(back))).program, back.program);
 });
 
 test('開始すると、その週の目標が記録に付く', () => {
   const s = S.initialState();
-  s.program.start = '2027-01-04';
+  trainedWeeks(s, 1, 2, 3, 4);
   S.startWorkout(s, s.templates[0], new Date(2027, 1, 1, 10));
   assert.deepEqual(s.active.entries.map(e => [e.exerciseId, e.sets.length]), [['bench', 4], ['bb-row', 3], ['db-shoulder', 3], ['pullup', 3]]);
   assert.deepEqual(s.active.entries[0].target, { sets: 4, min: 6, max: 10, week: 5 });
@@ -396,7 +430,7 @@ test('回数の候補は目標の上限まで。目標がなければ前回の2�
 
 test('交互の種目は1セットずつ入れ替わる', () => {
   const s = S.initialState();
-  s.program.start = '2027-01-04';
+  trainedWeeks(s, 1, 2, 3, 4);
   S.startWorkout(s, s.templates[2], new Date(2027, 1, 4, 10));
   const order = [];
   let entry = s.active.entries[3];
@@ -422,12 +456,12 @@ const record = (week, left, ...reps) => ({
 });
 
 test('全セットが上限に届き余力もあれば、刻み1つ分上げる', () => {
-  assert.deepEqual(S.advise(record(1, 3, 10, 10), 2.5), { kind: 'up', step: 2.5, weight: 22.5 });
+  assert.deepEqual(S.advise(record(1, 3, 10, 10), 2.5), { kind: 'up', from: 20, delta: 2.5, weight: 22.5 });
   assert.equal(S.advise(record(1, 4, 11, 10), 1.25).weight, 21.25);
 });
 
 test('上限に届かないセットがあれば据え置き', () => {
-  assert.deepEqual(S.advise(record(1, 4, 10, 9), 2.5), { kind: 'keep', weight: 20, reason: 'reps' });
+  assert.deepEqual(S.advise(record(1, 4, 10, 9), 2.5), { kind: 'keep', from: 20, weight: 20, delta: 0, reason: 'reps' });
   assert.equal(S.advise(record(1, 4, 10), 2.5).reason, 'reps', '予定より少ないセット数');
 });
 
@@ -447,7 +481,7 @@ test('余力が未入力なら据え置き。目標のない記録は判定し�
 test('セットごとに重さが違うときは、上げ幅だけを出す', () => {
   const r = record(5, 2, 10, 10);
   r.sets[1].weight = 17.5;
-  assert.deepEqual(S.advise(r, 2.5), { kind: 'up', step: 2.5, weight: null });
+  assert.deepEqual(S.advise(r, 2.5), { kind: 'up', from: null, delta: 2.5, weight: null });
 });
 
 test('懸垂には余力を聞かない', () => {
@@ -479,6 +513,140 @@ test('目標や余力だけが壊れていても、重量と回数は読める',
   const back = S.validate(s).workouts.find(w => w.id === 'b').entries[0];
   assert.deepEqual(back, { exerciseId: 'bench', sets: [{ weight: 60, reps: 10 }, { weight: 60, reps: 8 }] });
   assert.equal(S.validate({ ...s, program: { start: '2027-02-30' } }).program.start, null);
+});
+
+/* ---------- 4. 案と候補の一致・刻み・下げる・準備セット ---------- */
+
+const sets = (...list) => list.map(([weight, reps, warm]) => ({ weight, reps, ...(warm && { warm: true }) }));
+/** 前回の記録がある状態で、同じ種目を始める。 */
+function again(exerciseId, last, { left = 3, min = 8, max = 12, now = 2, ...more } = {}) {
+  const s = Object.assign(S.initialState(), more);
+  const target = { sets: 2, min, max, week: 1 };
+  s.workouts = [{ id: 'p', name: '', startedAt: '2027-01-04T01:00:00.000Z', entries: [{ exerciseId, sets: last, target, left }] }];
+  S.startWorkout(s, null, new Date('2027-01-11T01:00:00.000Z'));
+  S.addEntry(s, exerciseId, now, target);
+  const entry = s.active.entries[0];
+  const resolve = i => S.resolveSet(entry.sets[i], S.suggestion(entry, i, S.basis(s, entry).plan), false);
+  return { s, entry, resolve };
+}
+
+test('上げる案の重さが最初から候補に入り、前回の重さでは記録されない', () => {
+  const { s, entry, resolve } = again('one-row', sets([18, 12], [18, 12]), { dbStep: 2 });
+  assert.equal(S.basis(s, entry).advice.weight, 20);
+  assert.deepEqual([0, 1].map(i => [resolve(i).weight, resolve(i).field]), [[20, 'reps'], [20, 'reps']]);
+  entry.sets[0].reps = '9';
+  assert.deepEqual(resolve(0), { weight: 20, reps: 9 });
+  // 前回の重さを自分で入れたときは、これまでどおり回数を補う
+  entry.sets[1].weight = '18';
+  assert.deepEqual(resolve(1), { weight: 18, reps: 12 });
+});
+
+test('案に従わず、前回の重さに戻せる。済んだセットは変えない', () => {
+  const { s, entry, resolve } = again('bench', sets([40, 12], [40, 12]));
+  Object.assign(entry.sets[0], { weight: '42.5', reps: '8', done: true });
+  entry.sets[1].weight = '42.5';
+  S.setFollow(entry, false);
+  assert.deepEqual(resolve(1), { weight: 40, reps: 12 });
+  assert.equal(entry.sets[0].weight, '42.5');
+  S.setFollow(entry, true);
+  assert.equal(resolve(1).weight, 42.5);
+  assert.equal(S.validate(JSON.parse(JSON.stringify(s))).active.entries[0].follow, true);
+});
+
+test('前回よりセットが増えた分は、今回の直前のセットで補う', () => {
+  const { entry, resolve } = again('bench', sets([40, 12], [40, 12]), { now: 3 });
+  Object.assign(entry.sets[1], { weight: '42.5', reps: '8', done: true });
+  assert.deepEqual(resolve(2), { weight: 42.5, reps: 8 });
+});
+
+test('ダンベルの刻みは共通の設定を使い、種目ごとの設定を優先する', () => {
+  const s = S.initialState();
+  for (const id of ['one-row', 'side-raise', 'goblet', 'bulgarian', 'db-curl']) assert.equal(S.stepOf(s, id), null, id);
+  for (const id of ['bench', 'squat', 'deadlift', 'calf']) assert.equal(S.stepOf(s, id), 2.5, id);
+  s.dbStep = 2;
+  s.steps['side-raise'] = 1;
+  assert.deepEqual([S.stepOf(s, 'one-row'), S.stepOf(s, 'side-raise'), S.stepOf(s, 'bench')], [2, 1, 2.5]);
+  assert.equal(S.validate(JSON.parse(JSON.stringify(s))).dbStep, 2);
+  assert.equal(S.validate({ ...s, dbStep: 3 }).dbStep, null);
+});
+
+test('ダンベルの刻みが未設定なら、次の重さを推測しない', () => {
+  const { s, entry, resolve } = again('one-row', sets([18, 12], [18, 12]));
+  assert.deepEqual(S.basis(s, entry).advice, { kind: 'up', from: 18, delta: null, weight: null });
+  assert.equal(resolve(0).field, 'weight');
+  Object.assign(entry.sets[0], { weight: '20', reps: '9', done: true });
+  // 2セット目は今回の重さを引き継ぐが、回数は決めつけない
+  assert.deepEqual([resolve(1).weight, resolve(1).field], [20, 'reps']);
+});
+
+test('半分を超えるセットが下限に届かなければ、届きそうな重さまで下げる', () => {
+  const at = (list, left = 0, step = 2.5) => S.advise({ sets: sets(...list), target: { sets: 2, min: 8, max: 10, week: 1 }, left }, step);
+  assert.deepEqual(at([[40, 3], [40, 2]]), { kind: 'down', from: 40, delta: -10, weight: 30 });
+  assert.equal(at([[40, 7], [40, 7]], 1).weight, 35);
+  assert.equal(at([[40, 9], [40, 7]]).kind, 'keep', '半分だけなら据え置き');
+  assert.equal(at([[40, 8], [40, 8]]).kind, 'keep');
+  assert.equal(at([[40, 3]]).kind, 'down', '途中でやめても判断する');
+  assert.equal(at([[40, 3], [35, 3]]).weight, null, '重さが違えば下げ幅だけ');
+  assert.ok(at([[40, 3], [35, 3]]).delta < 0);
+  assert.deepEqual(at([[18, 3], [18, 3]], 0, null), { kind: 'down', from: 18, delta: null, weight: null });
+});
+
+test('下げても0kg以下にはしない', () => {
+  const at = (weight, step) => S.advise({ sets: sets([weight, 1], [weight, 1]), target: { sets: 2, min: 12, max: 15, week: 1 } }, step);
+  assert.equal(at(4, 1).weight, 2);
+  assert.equal(at(3, 2).weight, 1);
+  assert.deepEqual(at(2, 2), { kind: 'keep', from: 2, weight: 2, delta: 0, reason: 'floor' });
+});
+
+test('下げる案も最初から候補に入る', () => {
+  const { resolve } = again('bench', sets([40, 3], [40, 2]), { left: 0 });
+  assert.deepEqual([resolve(0).weight, resolve(0).field], [30, 'reps']);
+});
+
+test('準備セットは判定に影響しない', () => {
+  const entry = { sets: sets([20, 5, true], [40, 10], [40, 10]), target: { sets: 2, min: 8, max: 10, week: 1 }, left: 3 };
+  assert.deepEqual(S.advise(entry, 2.5), { kind: 'up', from: 40, delta: 2.5, weight: 42.5 });
+  assert.equal(S.advise({ ...entry, sets: entry.sets.slice(0, 1) }, 2.5), null);
+});
+
+test('準備セットは本番の前に入り、候補は準備どうし・本番どうしで対応する', () => {
+  const { entry, resolve } = again('bench', sets([20, 5, true], [40, 9], [40, 8]));
+  S.addWarm(entry);
+  S.addWarm(entry);
+  assert.deepEqual(entry.sets.map(s => s.warm), [true, true, false, false]);
+  assert.deepEqual(resolve(0), { weight: 20, reps: 5 });
+  assert.equal(resolve(1).field, 'weight', '前回にない準備セットは補わない');
+  assert.deepEqual([resolve(2), resolve(3)], [{ weight: 40, reps: 9 }, { weight: 40, reps: 8 }]);
+  S.shiftWeights(entry, null, 2.5);
+  assert.equal(entry.sets[0].weight, '', '±は準備セットを動かさない');
+  entry.sets[0].done = true;
+  S.dropSkippedWarm(entry);
+  assert.deepEqual(entry.sets.map(s => s.warm), [true, false, false]);
+});
+
+test('準備セットは保存・編集・読み込みで失われず、次回の本番のセット数に含めない', () => {
+  let { s, entry } = again('bench', sets([40, 9], [40, 8]));
+  S.addWarm(entry);
+  entry.sets.forEach((x, i) => Object.assign(x, { weight: i ? '40' : '20', reps: i ? '9' : '5', done: true }));
+  S.finishWorkout(s);
+  S.editWorkout(s, s.workouts[0].id);
+  S.finishWorkout(s);
+  s = S.validate(JSON.parse(JSON.stringify(s)));
+  assert.deepEqual(s.workouts[0].entries[0].sets, sets([20, 5, true], [40, 9], [40, 9]));
+  assert.equal(S.formatSets(s.workouts[0].entries[0].sets, false), '準備20kg×5　40kg×9・9');
+  S.startWorkout(s, null, new Date('2027-01-18T01:00:00.000Z'));
+  S.addEntry(s, 'bench');
+  assert.equal(s.active.entries[0].sets.length, 2);
+});
+
+test('更新前に始めた記録は、途中で候補の重さが変わらない', () => {
+  const { s, entry } = again('bench', sets([40, 12], [40, 12]));
+  Object.assign(entry.sets[0], { weight: '40', reps: '12', done: true });
+  const old = JSON.parse(JSON.stringify(s));
+  delete old.active.entries[0].follow;
+  assert.equal(S.validate(old).active.entries[0].follow, false);
+  old.active.entries[0].sets[0].done = false;
+  assert.equal(S.validate(old).active.entries[0].follow, true);
 });
 
 test('sw.jsのVERSIONが配信ファイルと一致する（違えば npm run stamp）', () => {

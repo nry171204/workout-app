@@ -1,6 +1,7 @@
 import * as S from './store.js';
 
 const $ = id => document.getElementById(id);
+let migrated = false; // 旧形式から読み込んだか
 let lastSaved = null; // 最後に読み書きした内容。ほかの画面で変更されたかを見分ける
 let state = load();
 let tab = 'record';
@@ -17,7 +18,10 @@ function load() {
   try {
     raw = localStorage.getItem(S.KEY);
     lastSaved = raw;
-    return raw ? S.validate(JSON.parse(raw)) : S.initialState();
+    if (!raw) return S.initialState();
+    const data = S.validate(JSON.parse(raw));
+    migrated = JSON.stringify(data) !== raw;
+    return data;
   } catch (err) {
     console.error(err);
     // 読めないデータを上書きして失わないよう、別名で退避してから初期状態で始める
@@ -144,12 +148,22 @@ const updateNotice = () => updated && h('section', { className: 'card notice' },
   h('p', { className: 'sub' }, '記録はそのまま残ります。'),
   button('更新する', () => location.reload(), 'main'));
 
+/** ダンベル共通の刻みを選ぶ欄。 */
+const dbStepSelect = () => h('select', {
+  id: 'db-step', 'aria-label': 'ダンベルの刻み',
+  onchange: e => { state.dbStep = Number(e.target.value); commit(`ダンベルの刻みを${kg(state.dbStep)}にしました`); },
+}, state.dbStep === null && h('option', { value: '', disabled: true, selected: true }, '選ぶ'),
+S.STEPS.map(n => h('option', { value: String(n), selected: n === state.dbStep }, `${n}kg`)));
+
+const needsDbStep = () => state.dbStep === null && state.templates.some(t => t.items.some(i =>
+  state.steps[i.exerciseId] === undefined && S.isDumbbell(S.findExercise(state, i.exerciseId))));
+
 const hasProgram = () => state.templates.some(t => t.day !== undefined);
 const dayLabel = text => { const [, m, d] = text.split('-').map(Number); return `${m}/${d}`; };
 
 function setStart(value) {
   if (!S.isDay(value)) return toast('開始日を選んでください');
-  state.program.start = value;
+  S.setStart(state, value);
   commit(`開始日を${dayLabel(value)}にしました`);
 }
 
@@ -189,6 +203,10 @@ function recordView() {
       h('p', { className: 'sub' }, '端末の故障や機種変更に備えて、ファイルに保存してください。'),
       button('書き出す', exportData, 'main')),
     hasProgram() && programCard(),
+    needsDbStep() && h('section', { className: 'card notice' },
+      h('h2', null, 'ダンベルは何kg刻みですか？'),
+      h('p', { className: 'sub' }, '次の重さを、ジムにある重さで出すために使います。あとから設定で変えられます。'),
+      dbStepSelect()),
     // 勧めるメニューを先頭に出す
     [...state.templates].sort((a, b) => (b === pick) - (a === pick)).map(t => {
       const last = S.lastDone(state, t);
@@ -267,12 +285,13 @@ function focusField(entry, i, field) {
 function completeSet(entry, i) {
   const ex = S.findExercise(state, entry.exerciseId);
   const set = entry.sets[i];
-  const r = S.resolveSet(set, S.suggestion(entry, i, S.previous(state, ex.id)), ex.bw);
+  const r = S.resolveSet(set, S.suggestion(entry, i, S.basis(state, entry).plan), ex.bw);
   if (r.error) {
     focusField(entry, i, r.field);
     return toast(r.error);
   }
   Object.assign(set, { auto: S.parseNum(set.reps) === null, weight: String(r.weight), reps: String(r.reps), done: true });
+  if (!set.warm) S.dropSkippedWarm(entry);
   picking = null;
   if (document.activeElement?.matches('input')) document.activeElement.blur(); // キーボードを閉じ、下の完了ボタンを見せる
   openId = ex.id;
@@ -280,7 +299,7 @@ function completeSet(entry, i) {
   if (entry.sets.every(s => s.done) && !state.active.editingId) {
     entry.left = null;
     entry.skipped = false;
-    if (S.isGraded(state, entry)) return commit(); // 余力の回答を待ってから次へ進む
+    if (S.pendingLeft(state) === entry) return commit(); // 余力の回答を待ってから次へ進む
   }
   advance(entry);
 }
@@ -297,20 +316,28 @@ function advance(entry, message) {
 const kg = w => `${w}kg`;
 /** 次の重さの判定を文にする。 */
 function adviceText(a) {
-  if (a.kind === 'up') return [`上げる ${a.weight === null ? `+${kg(a.step)}` : kg(a.weight)}`, `前回は全セット上限まででき、余力もありました（+${kg(a.step)}）`];
+  if (a.kind !== 'keep') {
+    const up = a.kind === 'up';
+    const size = a.weight !== null ? kg(a.weight) : a.delta !== null ? `${up ? '+' : '−'}${kg(Math.abs(a.delta))}` : `（${up ? '次に重い' : '軽い'}ダンベル）`;
+    const change = a.from !== null && a.weight !== null ? `（${kg(a.from)}→${kg(a.weight)}）` : '';
+    return [`${up ? '上げる' : '下げる'}${a.delta === null ? '' : ' '}${size}`, up
+      ? `前回は全セット上限まででき、余力もありました${change}`
+      : `前回は回数の下限に届かないセットが多かったので、届きそうな重さの目安です${change}`];
+  }
   return [`据え置き${a.weight === null ? '' : ` ${kg(a.weight)}`}`, {
     reps: '同じ重さで、全セットが回数の上限に届くまで増やします',
     hard: '回数は上限に届きましたが、余力が目安より少なめでした',
     unknown: '回数は上限に届きましたが、余力が未入力でした',
+    floor: '回数の下限に届きませんでしたが、これより軽くできないため、同じ重さで回数を増やします',
   }[a.reason]];
 }
 
-const finishedSets = entry => entry.sets.filter(s => s.done).map(s => ({ weight: S.parseNum(s.weight), reps: S.parseNum(s.reps) }));
+const finishedSets = entry => entry.sets.filter(s => s.done).map(s => ({ weight: S.parseNum(s.weight), reps: S.parseNum(s.reps), warm: s.warm }));
 
 function setLeft(entry, left) {
   entry.left = left;
   const a = S.advise({ ...entry, sets: finishedSets(entry) }, S.stepOf(state, entry.exerciseId));
-  return `次回は${adviceText(a)[0]}`;
+  return a ? `次回は${adviceText(a)[0]}` : undefined;
 }
 
 function leftButtons(entry, onPick) {
@@ -357,11 +384,12 @@ function renderDock() {
   const { entry, index } = next;
   const ex = S.findExercise(state, entry.exerciseId);
   const set = entry.sets[index];
-  const before = S.suggestion(entry, index, S.previous(state, ex.id));
+  const before = S.suggestion(entry, index, S.basis(state, entry).plan);
+  const target = set.warm ? null : entry.target;
   const r = S.resolveSet(set, before, ex.bw);
-  const where = `${ex.name} ${index + 1}セット目`;
-  const title = h('div', { className: 'where' }, where, entry.target && ['・', h('span', { className: 'keep' }, `目標${S.goalText(entry.target)}`)]);
-  const choices = S.repChoices(entry.target, before);
+  const where = `${ex.name} ${setName(entry, index)}`;
+  const title = h('div', { className: 'where' }, where, target && ['・', h('span', { className: 'keep' }, `目標${S.goalText(target)}`)]);
+  const choices = S.repChoices(target, before);
   if (choices && ((r.field === 'reps' && S.parseNum(set.reps) === null) || (!r.error && picking === set))) {
     // 重さは決まっていて、回数だけを選べばよいとき
     dock.classList.add('asking');
@@ -382,16 +410,33 @@ function renderDock() {
     button(r.error ? '入力' : [icon('check'), '完了'], once(() => completeSet(entry, index)), 'do', { id: 'dock-do', 'aria-label': `${r.error ? '入力' : '完了'}: ${where}` })));
 }
 
+/** 何セット目か。準備セットは別に数える。 */
+function setName(entry, i) {
+  const { warm } = entry.sets[i];
+  const n = entry.sets.slice(0, i + 1).filter(s => !!s.warm === !!warm).length;
+  return `${warm ? '準備' : ''}${n}セット目`;
+}
+
+/** 次の重さの案。案の重さは最初から候補に入っているので、前回の重さに戻すボタンを添える。 */
+function adviceBlock(entry, advice) {
+  const [title, reason] = adviceText(advice);
+  const canSwitch = advice.kind !== 'keep' && !state.active.editingId && S.mainSets(entry).some(s => !s.done);
+  const label = entry.follow
+    ? (advice.from === null ? '前回の重さでやる' : `前回の${kg(advice.from)}でやる`)
+    : (advice.weight !== null ? `${kg(advice.weight)}にする` : '重さを変える');
+  return h('div', { className: `advice ${advice.kind}` }, h('strong', null, title), h('span', null, reason),
+    canSwitch && button(label, () => { S.setFollow(entry, !entry.follow); picking = null; commit(); }, `apply ${entry.follow ? 'quiet' : ''}`));
+}
+
 function entryCard(entry, open) {
   const ex = S.findExercise(state, entry.exerciseId);
-  const prev = S.previous(state, entry.exerciseId);
+  const { prev, advice, plan } = S.basis(state, entry);
   const finished = entry.sets.every(s => s.done);
   const doneSets = finishedSets(entry);
   const graded = S.isGraded(state, entry);
-  const advice = graded && S.advise(prev, S.stepOf(state, ex.id));
   const t = entry.target;
   const summary = doneSets.length ? S.formatSets(doneSets, ex.bw) : [
-    `${entry.sets.length}セット${t ? ` ${S.goalText(t)}` : ''}`,
+    `${S.mainSets(entry).length}セット${t ? ` ${S.goalText(t)}` : ''}`,
     advice ? adviceText(advice)[0] : prev && `前回 ${S.formatSets(prev.sets, ex.bw)}`,
   ].filter(Boolean).join('・');
   const partner = state.active.entries.find(e => e.exerciseId === t?.pair || (e.target?.pair === ex.id));
@@ -406,41 +451,51 @@ function entryCard(entry, open) {
       t && h('p', { className: 'goal' },
         h('strong', null, `目標 ${S.goalText(t)}`), graded && h('span', null, `余力の目安 ${S.effortText(t.week)}`),
         t.note && h('span', null, t.note), partner && h('span', null, `${exName(partner.exerciseId)}と1セットずつ交互`)),
-      advice && h('div', { className: `advice ${advice.kind}` }, h('strong', null, adviceText(advice)[0]), h('span', null, adviceText(advice)[1]),
-        advice.kind === 'up' && entry.sets.every(s => !s.done && !s.weight) &&
-          button(advice.weight === null ? `全セット+${kg(advice.step)}にする` : `${kg(advice.weight)}にする`, () => { S.shiftWeights(entry, prev, advice.step); commit(); }, 'apply')),
+      advice && adviceBlock(entry, advice),
       h('div', { className: 'set head', 'aria-hidden': 'true' }, ['', '前回', ex.bw ? '追加kg' : 'kg', '回', '完了'].map(t => h('span', null, t))),
-      entry.sets.map((set, i) => setRow(entry, set, i, ex, prev)),
-      finished && graded && S.pendingLeft(state) !== entry && h('div', { className: 'answer' },
+      entry.sets.map((set, i) => setRow(entry, set, i, ex, prev, plan)),
+      finished && graded && S.mainSets(entry).length > 0 && S.pendingLeft(state) !== entry && h('div', { className: 'answer' },
         h('span', { className: 'sub' }, 'あと何回できたか'),
         leftButtons(entry, n => commit(setLeft(entry, n)))),
-      stepper(entry, ex, prev),
+      stepper(entry, ex, plan),
     ]);
 }
 
-function stepper(entry, ex, prev) {
+function stepper(entry, ex, plan) {
   const step = S.stepOf(state, ex.id);
-  const disabled = entry.sets.every(s => s.done);
+  const mains = S.mainSets(entry);
+  const disabled = mains.every(s => s.done);
   const more = moreId === ex.id;
   const shift = (sign, mark, word) => button(`${mark}${step}`, () => {
-    S.shiftWeights(entry, prev, sign * step); commit();
+    S.shiftWeights(entry, plan, sign * step); commit();
   }, 'num', { id: `${ex.id}-${word}`, disabled, 'aria-label': `${mark}${step} ${ex.name}の残りのセットの重量を${word}` });
   return [
-    h('div', { className: 'stepper', role: 'group', 'aria-label': `${ex.name}の重量の調整` },
-      h('span', null, '残りのセットの重量'), shift(-1, '−', '下げる'), shift(1, '+', '上げる')),
-    h('div', { className: 'row between' },
-      button('セットを追加', () => { entry.sets.push({ weight: '', reps: '', done: false, auto: false }); openId = ex.id; commit(); }, 'plain'),
+    step === null
+      ? h('div', { className: 'stepper ask-step' }, h('span', null, 'ダンベルは何kg刻みですか？'), dbStepSelect())
+      : h('div', { className: 'stepper', role: 'group', 'aria-label': `${ex.name}の重量の調整` },
+        h('span', null, '残りのセットの重量'), shift(-1, '−', '下げる'), shift(1, '+', '上げる')),
+    h('div', { className: 'row between tools' },
+      (state.active.editingId || !mains.some(s => s.done)) &&
+        button('準備セットを追加', () => { S.addWarm(entry); openId = ex.id; commit(); }, 'plain'),
+      button('セットを追加', () => { entry.sets.push(S.blankSet()); openId = ex.id; commit(); }, 'plain'),
       button(['その他の変更', icon('chevron')], () => { moreId = more ? null : ex.id; render(); }, 'plain more', { id: `${ex.id}-more`, 'aria-expanded': String(more) })),
     more && h('div', { className: 'extra' },
       h('label', { className: 'row between' }, '重量の刻み',
         h('select', {
           id: `${ex.id}-step`, 'aria-label': `${ex.name}の重量の刻み`,
-          onchange: e => { state.steps[ex.id] = Number(e.target.value); commit(); },
-        }, S.STEPS.map(n => h('option', { value: String(n), selected: n === step }, `${n}kg`)))),
+          onchange: e => {
+            if (e.target.value) state.steps[ex.id] = Number(e.target.value); else delete state.steps[ex.id];
+            commit();
+          },
+        }, S.isDumbbell(ex) && h('option', { value: '' }, state.dbStep === null ? '共通（未設定）' : `共通 ${kg(state.dbStep)}`),
+        S.STEPS.map(n => h('option', { value: String(n), selected: n === (state.steps[ex.id] ?? (S.isDumbbell(ex) ? null : step)) }, kg(n))))),
+      h('div', { className: 'marks' }, h('span', null, '準備セットにするもの（上から）'),
+        h('div', { className: 'row', role: 'group', 'aria-label': `${ex.name}の準備セットにするもの` }, entry.sets.map((s, i) =>
+          button(String(i + 1), () => { s.warm = !s.warm; openId = ex.id; commit(); }, 'num mark', { id: `${ex.id}-${i}-warm`, 'aria-pressed': String(!!s.warm), 'aria-label': `上から${i + 1}番目` })))),
       h('div', { className: 'row' },
         button('セットを削除', () => {
-          commitWithUndo(`${entry.sets.length}セット目を削除しました`, () => { entry.sets.pop(); openId = ex.id; });
-        }, 'danger', { disabled: entry.sets.length < 2 }),
+          commitWithUndo(`${mains.length}セット目を削除しました`, () => { entry.sets.splice(entry.sets.lastIndexOf(mains.at(-1)), 1); openId = ex.id; });
+        }, 'danger', { disabled: mains.length < 2 }),
         button('種目を外す', () => {
           commitWithUndo(`${ex.name}を外しました`, () => {
             state.active.entries = state.active.entries.filter(e => e !== entry);
@@ -452,9 +507,9 @@ function stepper(entry, ex, prev) {
 
 const hint = (set, suggested, field) => String((field === 'weight' ? suggested?.weight : S.repsHint(set, suggested)) ?? '');
 
-function setRow(entry, set, i, ex, prev) {
-  const suggested = S.suggestion(entry, i, prev);
-  const label = `${ex.name} ${i + 1}セット目`;
+function setRow(entry, set, i, ex, prev, plan) {
+  const suggested = S.suggestion(entry, i, plan);
+  const label = `${ex.name} ${setName(entry, i)}`;
   const key = `${ex.id}-${i}`;
   const isNext = S.nextSet(state.active, ex.id)?.index === i && !set.done;
   const input = (field, inputMode, text) => h('input', {
@@ -478,7 +533,7 @@ function setRow(entry, set, i, ex, prev) {
       save();
       // 重さを変えると、この行と後の行の候補が変わる
       entry.sets.forEach((x, n) => ['weight', 'reps'].forEach(k => {
-        $(`${ex.id}-${n}-${k}`).placeholder = hint(x, S.suggestion(entry, n, prev), k);
+        $(`${ex.id}-${n}-${k}`).placeholder = hint(x, S.suggestion(entry, n, plan), k);
       }));
       renderDock();
     },
@@ -489,9 +544,10 @@ function setRow(entry, set, i, ex, prev) {
     openId = ex.id;
     commit();
   }, `tick ${set === justDone ? 'just' : ''}`, { id: `${key}-tick`, 'aria-pressed': String(set.done), 'aria-label': `${label} 完了` });
-  const before = prev?.sets[i];
+  const order = entry.sets.slice(0, i).filter(s => !!s.warm === !!set.warm).length;
+  const before = prev?.sets.filter(s => !!s.warm === !!set.warm)[order];
   const row = h('div', { className: `set ${set.done ? 'done' : ''} ${isNext ? 'next' : ''}` },
-    h('span', { className: 'num' }, String(i + 1)),
+    h('span', { className: 'num' }, set.warm ? '準' : String(order + 1)),
     h('span', { className: 'num prev' }, before ? S.formatSet(before, ex.bw).replace('kg', '').replace('×', '\u200b×') : '–'),
     input('weight', 'decimal', '重量'), input('reps', 'numeric', '回数'), tick);
   return row;
@@ -712,13 +768,17 @@ function settingsView() {
     h('section', { className: 'card' },
       h('h2', null, '4日メニューの開始日'),
       h('p', { className: 'sub' }, state.program.start
-        ? `今日は${S.weekOf(state)}週目として表示しています。1〜4週目と5週目からで、種目・セット数・回数が変わります。`
+        ? `今日は${S.weekOf(state)}週目です。トレーニングした週だけを数えるので、休んだ週の分は進みません。1〜4週目と5週目からで、種目・セット数・回数が変わります。`
         : '未設定のため、1週目として表示しています。'),
       h('label', { className: 'field' }, '開始日',
         h('input', { type: 'date', id: 'start-date', value: state.program.start ?? '', onchange: e => setStart(e.target.value) })),
       missing.length > 0 && button(`消した日を入れ直す（${missing.map(t => t.name).join('、')}）`, () => {
         commitWithUndo('メニューを入れ直しました', () => { state.templates.unshift(...missing); });
       }, 'wide')),
+    h('section', { className: 'card' },
+      h('h2', null, 'ダンベルの刻み'),
+      h('p', { className: 'sub' }, 'ダンベルの全種目に使います。違う刻みの種目は、記録中の「その他の変更」で個別に変えられます。'),
+      dbStepSelect()),
     'wakeLock' in navigator && h('section', { className: 'card' },
       h('h2', null, '記録中の画面'),
       h('label', { className: 'check' },
@@ -801,6 +861,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 render();
+if (migrated) save(); // 旧形式から補った値を、読み直すたびに変えないよう確定する
 navigator.storage?.persist?.().catch(() => {});
 if ('serviceWorker' in navigator) {
   const sw = navigator.serviceWorker;
