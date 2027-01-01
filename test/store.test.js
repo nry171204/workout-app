@@ -6,8 +6,11 @@ import { expectedVersion, readSw } from '../scripts/stamp.mjs';
 const workout = (id, startedAt, exerciseId, ...sets) => ({
   id, name: '', startedAt, entries: [{ exerciseId, sets: sets.map(([weight, reps]) => ({ weight, reps })) }],
 });
+const plain = (name, ...ids) => ({ id: name, name, items: ids.map(exerciseId => ({ exerciseId, sets: 3 })) });
+const samples = () => [plain('胸の日', 'bench', 'incline-db', 'pushdown'), plain('背中の日', 'lat-pull'), plain('脚の日', 'squat')];
+const withSamples = () => ({ ...S.initialState(), templates: samples() });
 const withHistory = () => ({
-  ...S.initialState(),
+  ...withSamples(),
   workouts: [
     workout('b', '2026-12-20T10:00:00.000Z', 'bench', [60, 10], [60, 8]),
     workout('a', '2026-12-10T10:00:00.000Z', 'bench', [55, 10]),
@@ -38,7 +41,9 @@ test('空欄は前回の同じセット、なければ今回の直前のセッ�
   const prev = { sets: [{ weight: 60, reps: 10 }] };
   const entry = { sets: [{ weight: '65', reps: '' }, { weight: '', reps: '' }] };
   assert.deepEqual(S.suggestion(entry, 0, prev), { weight: 60, reps: 10 });
-  assert.deepEqual(S.suggestion(entry, 1, prev), { weight: 65, reps: 10 });
+  assert.deepEqual(S.suggestion(entry, 1, prev), { weight: 65, reps: null });
+  entry.sets[0].reps = '7';
+  assert.deepEqual(S.suggestion(entry, 1, prev), { weight: 65, reps: 7 });
   assert.equal(S.suggestion(entry, 0, null), null);
 });
 
@@ -50,7 +55,7 @@ test('セット確定: 自重種目だけ重量の省略を許す', () => {
 });
 
 test('テンプレートから始め、完了したセットだけ保存する', () => {
-  const s = S.initialState();
+  const s = withSamples();
   S.startWorkout(s, s.templates[0]);
   assert.equal(S.countSets(s.active).total, 9);
   assert.equal(S.finishWorkout(s), false);
@@ -148,7 +153,7 @@ test('履歴の表記: 同じ重量は回数だけ並べる', () => {
 });
 
 test('次のセット: 開いている種目を優先し、終わっていれば上から探す', () => {
-  const s = S.initialState();
+  const s = withSamples();
   S.startWorkout(s, s.templates[0]);
   const at = id => { const n = S.nextSet(s.active, id); return n && [n.entry.exerciseId, n.index]; };
   assert.deepEqual(at('pushdown'), ['pushdown', 0]);
@@ -174,12 +179,194 @@ test('経過日数は時刻でなく日付で数える', () => {
 });
 
 test('間が空いたメニューは、行ったことのあるものから選ぶ', () => {
-  const s = S.initialState();
+  const s = withSamples();
   const done = (id, day, name) => ({ ...workout(id, `2027-01-0${day}T10:00:00.000Z`, 'bench', [60, 10]), name });
   s.workouts = [done('b', 5, '胸の日')];
   assert.equal(S.longestAgo(s), null);
   s.workouts.push(done('a', 2, '脚の日'));
   assert.equal(S.longestAgo(s).name, '脚の日');
+});
+
+/* ---------- 1. 回数の誤記録 ---------- */
+
+test('重さを変えたら、空欄の回数を前回の値で確定しない', () => {
+  const before = { weight: 20, reps: 10 };
+  const r = S.resolveSet({ weight: '22.5', reps: '' }, before, false);
+  assert.equal(r.field, 'reps');
+  assert.match(r.error, /重さを変えた/);
+  assert.equal(S.resolveSet({ weight: '17.5', reps: '' }, before, false).field, 'reps');
+  assert.deepEqual(S.resolveSet({ weight: '22.5', reps: '8' }, before, false), { weight: 22.5, reps: 8 });
+});
+
+test('同じ重さなら、これまでどおり空欄で確定できる', () => {
+  const before = { weight: 20, reps: 10 };
+  for (const weight of ['', '20', '20.0', '２０']) {
+    assert.deepEqual(S.resolveSet({ weight, reps: '' }, before, false), { weight: 20, reps: 10 }, weight);
+  }
+  assert.deepEqual(S.resolveSet({ weight: '', reps: '' }, { weight: 0, reps: 8 }, true), { weight: 0, reps: 8 });
+  assert.equal(S.resolveSet({ weight: '5', reps: '' }, { weight: 0, reps: 8 }, true).field, 'reps');
+});
+
+test('±で重さを変えた全セットで、回数の入力が必要になる', () => {
+  const prev = { sets: [{ weight: 20, reps: 10 }, { weight: 20, reps: 9 }] };
+  const entry = { sets: [1, 2, 3].map(() => ({ weight: '', reps: '', done: false })) };
+  S.shiftWeights(entry, prev, 2.5);
+  const result = i => S.resolveSet(entry.sets[i], S.suggestion(entry, i, prev), false);
+  assert.deepEqual([0, 1, 2].map(i => result(i).field), ['reps', 'reps', 'reps']);
+  Object.assign(entry.sets[1], { reps: '7', done: true });
+  // 前回にない3セット目は、今回の直前のセットと同じ重さなので補える
+  assert.deepEqual(result(2), { weight: 22.5, reps: 7 });
+});
+
+/* ---------- 2. 4日メニュー ---------- */
+
+const text = (s, i, week) => s.templates[i].items.map(x => S.planFor(x, week)).filter(Boolean)
+  .map(p => `${S.findExercise(s, p.exerciseId).name} ${p.sets}×${S.goalText(p.target)}`);
+
+test('4日メニュー: 1〜4週目', () => {
+  const s = S.initialState();
+  assert.deepEqual(s.templates.map(t => [t.day, t.name]), [[1, '月 上半身A'], [2, '火 下半身A'], [4, '木 上半身B'], [5, '金 下半身B']]);
+  assert.deepEqual(text(s, 0, 1), ['ベンチプレス 2×8〜10回', 'ワンハンドダンベルロウ 2×8〜12回', 'ダンベルショルダープレス 2×8〜12回', '懸垂 2×下ろすだけ3〜5回']);
+  assert.deepEqual(text(s, 1, 2), ['スクワット 2×8〜10回', 'ルーマニアンデッドリフト 2×8〜10回', 'ブルガリアンスクワット 2×片脚8〜10回']);
+  assert.deepEqual(text(s, 2, 3), ['インクラインダンベルプレス 3×8〜12回', 'ワンハンドダンベルロウ 3×8〜12回', 'サイドレイズ 3×12〜15回', 'ダンベルカール 3×10〜12回']);
+  assert.deepEqual(text(s, 3, 4), ['デッドリフト 3×5回', 'ゴブレットスクワット 3×10〜12回', 'ダンベルヒップスラスト 3×10〜12回']);
+});
+
+test('4日メニュー: 5週目から', () => {
+  const s = S.initialState();
+  assert.deepEqual(text(s, 0, 5), ['ベンチプレス 4×6〜10回', 'ベントオーバーロウ 3×8〜10回', 'ダンベルショルダープレス 3×8〜12回', '懸垂 3×できる回数']);
+  assert.deepEqual(text(s, 1, 5), ['スクワット 3×6〜10回', 'ルーマニアンデッドリフト 3×8〜12回', 'ブルガリアンスクワット 3×片脚8〜12回', 'カーフレイズ 3×10〜15回']);
+  assert.deepEqual(text(s, 2, 9), ['インクラインダンベルプレス 4×8〜12回', 'ワンハンドダンベルロウ 3×8〜12回', 'サイドレイズ 4×12〜15回', 'ダンベルカール 3×10〜12回', 'ダンベルフレンチプレス 3×10〜12回']);
+  assert.deepEqual(text(s, 3, 5), ['デッドリフト 3×5〜8回', 'ゴブレットスクワット 3×10〜12回', 'ダンベルヒップスラスト 3×10〜15回', 'カーフレイズ 3×10〜15回']);
+  assert.equal(S.planFor(s.templates[3].items[0], 5).target.note, '床から約22cmで開始');
+});
+
+test('週は開始日から7日ごとに進む。未設定と開始前は1週目', () => {
+  const s = S.initialState();
+  assert.equal(S.weekOf(s, new Date(2030, 0, 1)), 1);
+  s.program.start = '2027-01-06';
+  const on = (m, d, h = 12) => S.weekOf(s, new Date(2027, m - 1, d, h));
+  assert.deepEqual([on(1, 1), on(1, 6, 0), on(1, 12, 23), on(1, 13, 0), on(2, 2, 23), on(2, 3, 0)], [1, 1, 1, 2, 4, 5]);
+});
+
+test('開始すると、その週の目標が記録に付く', () => {
+  const s = S.initialState();
+  s.program.start = '2027-01-04';
+  S.startWorkout(s, s.templates[0], new Date(2027, 1, 1, 10));
+  assert.deepEqual(s.active.entries.map(e => [e.exerciseId, e.sets.length]), [['bench', 4], ['bb-row', 3], ['db-shoulder', 3], ['pullup', 3]]);
+  assert.deepEqual(s.active.entries[0].target, { sets: 4, min: 6, max: 10, week: 5 });
+});
+
+test('旧データには4日分を先頭に足し、記録と今あるメニューは残す', () => {
+  const { program, ...old } = withHistory();
+  old.custom = [{ id: 'mine', name: 'ワンハンドダンベルロウ', part: '背中', bw: false }];
+  old.templates[0].items[0].sets = 5;
+  const s = S.validate(old);
+  assert.deepEqual(s.templates.map(t => t.name), ['月 上半身A', '火 下半身A', '木 上半身B', '金 下半身B', '胸の日', '背中の日', '脚の日']);
+  assert.deepEqual(s.templates.slice(4), old.templates);
+  assert.equal(s.workouts.length, 3);
+  // 同じ名前で自分で追加した種目があれば、そちらを使い、一覧でも重複させない
+  assert.equal(s.templates[0].items[1].exerciseId, 'mine');
+  assert.equal(S.exercises(s).filter(e => e.name === 'ワンハンドダンベルロウ').length, 1);
+  // 消したあとに読み直しても戻らない
+  s.templates = s.templates.slice(4);
+  assert.equal(S.validate(JSON.parse(JSON.stringify(s))).templates.length, 3);
+});
+
+test('今日の曜日のメニュー。終えた日と休みの日はなし', () => {
+  const s = S.initialState();
+  const monday = new Date(2027, 0, 4, 12);
+  assert.equal(S.todaysTemplate(s, monday).name, '月 上半身A');
+  assert.equal(S.todaysTemplate(s, new Date(2027, 0, 6, 12)), null);
+  s.workouts = [{ ...workout('a', new Date(2027, 0, 4, 9).toISOString(), 'bench', [60, 10]), name: '月 上半身A' }];
+  assert.equal(S.todaysTemplate(s, monday), null);
+});
+
+test('交互の種目は1セットずつ入れ替わる', () => {
+  const s = S.initialState();
+  s.program.start = '2027-01-04';
+  S.startWorkout(s, s.templates[2], new Date(2027, 1, 4, 10));
+  const order = [];
+  let entry = s.active.entries[3];
+  for (let i = 0; i < 6; i++) {
+    order.push(entry.exerciseId);
+    entry.sets.find(x => !x.done).done = true;
+    entry = S.entryAfter(s.active, entry);
+  }
+  assert.deepEqual(order, ['db-curl', 'db-french', 'db-curl', 'db-french', 'db-curl', 'db-french']);
+  assert.equal(entry.exerciseId, 'incline-db');
+});
+
+test('目標回数の入力: 両方空欄は可、片方だけ・逆転は不可', () => {
+  assert.deepEqual(S.parseGoal('', null), { min: null, max: null });
+  assert.deepEqual(S.parseGoal('８', 12), { min: 8, max: 12 });
+  for (const [a, b] of [['8', ''], ['', '8'], ['10', '8'], ['0', '5'], ['x', '5']]) assert.equal(S.parseGoal(a, b), undefined);
+});
+
+/* ---------- 3. 次回の重さ ---------- */
+
+const record = (week, left, ...reps) => ({
+  sets: reps.map(n => ({ weight: 20, reps: n })), target: { sets: 2, min: 8, max: 10, week }, ...(left !== null && { left }),
+});
+
+test('全セットが上限に届き余力もあれば、刻み1つ分上げる', () => {
+  assert.deepEqual(S.advise(record(1, 3, 10, 10), 2.5), { kind: 'up', step: 2.5, weight: 22.5 });
+  assert.equal(S.advise(record(1, 4, 11, 10), 1.25).weight, 21.25);
+});
+
+test('上限に届かないセットがあれば据え置き', () => {
+  assert.deepEqual(S.advise(record(1, 4, 10, 9), 2.5), { kind: 'keep', weight: 20, reason: 'reps' });
+  assert.equal(S.advise(record(1, 4, 10), 2.5).reason, 'reps', '予定より少ないセット数');
+});
+
+test('必要な余力は週で変わる: 1〜2週目は3、3週目からは2', () => {
+  const kinds = [1, 2, 3, 4, 5, 9].map(week => [0, 1, 2, 3, 4].map(left => S.advise(record(week, left, 10, 10), 2.5).kind));
+  const from = n => [0, 1, 2, 3, 4].map(left => (left >= n ? 'up' : 'keep'));
+  assert.deepEqual(kinds, [from(3), from(3), from(2), from(2), from(2), from(2)]);
+});
+
+test('余力が未入力なら据え置き。目標のない記録は判定しない', () => {
+  assert.equal(S.advise(record(1, null, 10, 10), 2.5).reason, 'unknown');
+  assert.equal(S.advise({ sets: [{ weight: 20, reps: 10 }] }, 2.5), null);
+  assert.equal(S.advise(null, 2.5), null);
+  assert.equal(S.advise({ sets: [{ weight: 0, reps: 9 }], target: { sets: 1, min: null, max: null, week: 5 } }, 2.5), null);
+});
+
+test('セットごとに重さが違うときは、上げ幅だけを出す', () => {
+  const r = record(5, 2, 10, 10);
+  r.sets[1].weight = 17.5;
+  assert.deepEqual(S.advise(r, 2.5), { kind: 'up', step: 2.5, weight: null });
+});
+
+test('懸垂には余力を聞かない', () => {
+  const s = S.initialState();
+  S.startWorkout(s, s.templates[0]);
+  assert.deepEqual(s.active.entries.map(e => S.isGraded(s, e)), [true, true, true, false]);
+  s.active.entries[3].sets.forEach(x => { x.done = true; });
+  assert.equal(S.pendingLeft(s), undefined);
+  s.active.entries[0].sets.forEach(x => { x.done = true; });
+  assert.equal(S.pendingLeft(s).exerciseId, 'bench');
+});
+
+test('目標と余力は保存・読み込み・履歴の編集で失われず、次回の判定に使われる', () => {
+  let s = S.initialState();
+  S.startWorkout(s, s.templates[0], new Date(2027, 0, 4, 10));
+  s.active.entries[0].sets.forEach(x => Object.assign(x, { weight: '20', reps: '10', done: true }));
+  s.active.entries[0].left = 3;
+  s = S.validate(JSON.parse(JSON.stringify(s)));
+  S.finishWorkout(s);
+  S.editWorkout(s, s.workouts[0].id);
+  S.finishWorkout(s);
+  s = S.validate(JSON.parse(JSON.stringify(s)));
+  assert.equal(S.advise(S.previous(s, 'bench'), 2.5).weight, 22.5);
+});
+
+test('目標や余力だけが壊れていても、重量と回数は読める', () => {
+  const s = withHistory();
+  Object.assign(s.workouts[0].entries[0], { target: { min: 5 }, left: 99 });
+  const back = S.validate(s).workouts.find(w => w.id === 'b').entries[0];
+  assert.deepEqual(back, { exerciseId: 'bench', sets: [{ weight: 60, reps: 10 }, { weight: 60, reps: 8 }] });
+  assert.equal(S.validate({ ...s, program: { start: '2027-02-30' } }).program.start, null);
 });
 
 test('sw.jsのVERSIONが配信ファイルと一致する（違えば npm run stamp）', () => {

@@ -4,6 +4,7 @@ export const KEY = 'workout-app';
 export const STEPS = [0.5, 1, 1.25, 2, 2.5, 5, 10];
 export const DEFAULT_STEP = 2.5;
 export const BACKUP_DAYS = 30;
+export const MAX_LEFT = 4; // 余力の選択肢は0〜3と「4以上」
 export const PARTS = ['胸', '背中', '脚', '肩', '腕', '腹', 'その他'];
 
 // bw: 自重種目。重量は「追加した重さ」として扱い、空欄なら0とみなす。
@@ -21,6 +22,10 @@ const BUILTIN = [
   ['rear-raise', 'リアレイズ', '肩'],
   ['curl', 'アームカール', '腕'], ['hammer', 'ハンマーカール', '腕'],
   ['pushdown', 'プレスダウン', '腕'], ['dips', 'ディップス', '腕', true],
+  ['one-row', 'ワンハンドダンベルロウ', '背中'], ['db-shoulder', 'ダンベルショルダープレス', '肩'],
+  ['rdl', 'ルーマニアンデッドリフト', '脚'], ['bulgarian', 'ブルガリアンスクワット', '脚'],
+  ['goblet', 'ゴブレットスクワット', '脚'], ['db-hip', 'ダンベルヒップスラスト', '脚'],
+  ['db-curl', 'ダンベルカール', '腕'], ['db-french', 'ダンベルフレンチプレス', '腕'],
   ['crunch', 'クランチ', '腹', true], ['leg-raise', 'レッグレイズ', '腹', true],
 ].map(([id, name, part, bw = false]) => ({ id, name, part, bw }));
 
@@ -29,27 +34,134 @@ const builtinIds = new Set(BUILTIN.map(e => e.id));
 export const uid = () =>
   Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 
+/* ---------- 4日メニュー ---------- */
+
+// 1〜4週目(early)と5週目以降(late)で内容が変わる。earlyのセット数は週で決まる（planFor）。
+// min/maxがnullなら「できる回数」。how: 回数の数え方、pair: 交互に行う種目。
+const early = (min, max, more) => ({ min, max, ...more });
+const late = (sets, min, max, more) => ({ sets, min, max, ...more });
+const legs = { how: '片脚' };
+const block = { note: '床から約22cmで開始' };
+const PROGRAM = [
+  [1, '月 上半身A', [
+    ['bench', early(8, 10), late(4, 6, 10)],
+    ['one-row', early(8, 12), null],
+    ['bb-row', null, late(3, 8, 10)],
+    ['db-shoulder', early(8, 12), late(3, 8, 12)],
+    ['pullup', early(3, 5, { how: '下ろすだけ' }), late(3, null, null)],
+  ]],
+  [2, '火 下半身A', [
+    ['squat', early(8, 10), late(3, 6, 10)],
+    ['rdl', early(8, 10), late(3, 8, 12)],
+    ['bulgarian', early(8, 10, legs), late(3, 8, 12, legs)],
+    ['calf', null, late(3, 10, 15)],
+  ]],
+  [4, '木 上半身B', [
+    ['incline-db', early(8, 12), late(4, 8, 12)],
+    ['one-row', early(8, 12), late(3, 8, 12)],
+    ['side-raise', early(12, 15), late(4, 12, 15)],
+    ['db-curl', early(10, 12), late(3, 10, 12, { pair: 'db-french' })],
+    ['db-french', null, late(3, 10, 12)],
+  ]],
+  [5, '金 下半身B', [
+    ['deadlift', early(5, 5, block), late(3, 5, 8, block)],
+    ['goblet', early(10, 12), late(3, 10, 12)],
+    ['db-hip', early(10, 12), late(3, 10, 15)],
+    ['calf', null, late(3, 10, 15)],
+  ]],
+];
+
+/** 4日分のメニューを作る。同じ名前の種目を自分で追加していれば、記録が続くようそちらを使う。 */
+function programTemplates(custom) {
+  const own = id => custom.find(c => c.name === BUILTIN.find(b => b.id === id).name)?.id ?? id;
+  return PROGRAM.map(([day, name, items]) => ({
+    id: uid(), name, day,
+    items: items.map(([id, a, b]) => ({
+      exerciseId: own(id),
+      early: a && { ...a },
+      late: b && { ...b, ...(b.pair && { pair: own(b.pair) }) },
+    })),
+  }));
+}
+
+export const dayText = d =>
+  [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+
+/** 実在する日付のYYYY-MM-DDか。 */
+export function isDay(text) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text ?? '');
+  return !!m && dayText(new Date(+m[1], m[2] - 1, +m[3])) === text;
+}
+
+/** 開始日から数えた週（1から）。開始日が未設定か未来なら1週目とする。 */
+export function weekOf(state, at = new Date()) {
+  if (!state.program.start) return 1;
+  const [y, m, d] = state.program.start.split('-').map(Number);
+  return Math.max(1, Math.floor(Math.round((localDay(at) - new Date(y, m - 1, d)) / 86400000) / 7) + 1);
+}
+
+/** その週に行う内容。行わない種目ならnull。 */
+export function planFor(item, week) {
+  const phased = item.early !== undefined || item.late !== undefined;
+  const goal = !phased ? item : week <= 4 ? item.early : item.late;
+  if (!goal) return null;
+  const sets = goal.sets ?? (week <= 2 ? 2 : 3);
+  if (!phased && !goal.max) return { exerciseId: item.exerciseId, sets, target: null };
+  const { exerciseId, ...rest } = goal;
+  return { exerciseId: item.exerciseId, sets, target: { ...rest, sets, week } };
+}
+
+export const goalText = ({ min, max, how = '' }) =>
+  max === null ? 'できる回数' : `${how}${min === max ? max : `${min}〜${max}`}回`;
+
+/* ---------- 次回の重さ ---------- */
+
+export const effortText = week => (week <= 2 ? 'あと3〜4回' : week <= 4 ? 'あと2〜3回' : 'あと2回前後');
+// 余力がこの回数以上なら「まだ余力がある」とみなす（目安の下限）
+const neededLeft = week => (week <= 2 ? 3 : 2);
+
+/** 余力を聞く種目か。自重種目（懸垂など）と、回数の上限がない種目は対象外。 */
+export const isGraded = (state, entry) =>
+  !findExercise(state, entry.exerciseId).bw && !!entry.target?.max;
+
+/**
+ * 前回の記録から次の重さを決める。判断できる情報がなければnull。
+ * まず同じ重さで回数を増やし、全セットが上限に届いて余力もあれば、刻み1つ分上げる。
+ */
+export function advise(entry, step) {
+  const t = entry?.target;
+  if (!t?.max || !entry.sets.length) return null;
+  const first = entry.sets[0].weight;
+  const weight = entry.sets.every(s => s.weight === first) ? first : null; // セットごとに違えばnull
+  const keep = reason => ({ kind: 'keep', weight, reason });
+  if (entry.sets.length < t.sets || entry.sets.some(s => s.reps < t.max)) return keep('reps');
+  if (entry.left === undefined || entry.left === null) return keep('unknown');
+  if (entry.left < neededLeft(t.week)) return keep('hard');
+  return { kind: 'up', step, weight: weight === null ? null : Math.round((weight + step) * 100) / 100 };
+}
+
+/** 余力をまだ聞いていない、全セット完了した種目。過去の記録の編集中は聞かない。 */
+export const pendingLeft = state => (state.active.editingId ? undefined : state.active.entries.find(e =>
+  e.sets.every(s => s.done) && isGraded(state, e) && e.left === null && !e.skipped));
+
 export function initialState() {
-  const t = (name, ...items) => ({
-    id: uid(), name, items: items.map(([exerciseId, sets]) => ({ exerciseId, sets })),
-  });
   return {
     version: 1,
     custom: [],
-    templates: [
-      t('胸の日', ['bench', 3], ['incline-db', 3], ['pushdown', 3]),
-      t('背中の日', ['lat-pull', 3], ['cable-row', 3], ['curl', 3]),
-      t('脚の日', ['squat', 3], ['leg-press', 3], ['leg-curl', 3]),
-    ],
+    templates: programTemplates([]),
     workouts: [],
     active: null,
     steps: {}, // 種目ごとの重量の刻み。未設定ならDEFAULT_STEP
     lastExportAt: null,
+    program: { start: null }, // 4日メニューの開始日（YYYY-MM-DD）。項目自体がなければ、メニューを未追加の旧データ
   };
 }
 
-export const exercises = state => [...BUILTIN, ...state.custom];
-export const findExercise = (state, id) => exercises(state).find(e => e.id === id);
+// 同じ名前の種目を自分で追加済みなら、一覧にはそちらだけを出す
+export const exercises = state =>
+  [...BUILTIN.filter(b => !state.custom.some(c => c.name === b.name)), ...state.custom];
+export const findExercise = (state, id) =>
+  state.custom.find(e => e.id === id) ?? BUILTIN.find(e => e.id === id);
 
 /** 全角数字やカンマ小数も受け付ける。空欄はnull、数でなければNaN。 */
 export function parseNum(text) {
@@ -70,30 +182,42 @@ export function previous(state, exerciseId) {
     if (w.id === own || w.startedAt > before) continue;
     if (best && w.startedAt <= best.startedAt) continue;
     const entry = w.entries.find(e => e.exerciseId === exerciseId);
-    if (entry) best = { startedAt: w.startedAt, sets: entry.sets };
+    if (entry) best = { startedAt: w.startedAt, ...entry };
   }
   return best;
 }
 
-/** 空欄のときに使う値。前回の同じセット、なければ今回の一つ前のセット。 */
+/**
+ * 空欄のときに使う値。前回の同じセット、なければ今回の一つ前のセット。
+ * 一つ前のセットの回数が決まっていなければ、repsはnull。
+ */
 export function suggestion(entry, i, prev) {
   if (prev?.sets[i]) return prev.sets[i];
   if (i === 0) return null;
   const before = entry.sets[i - 1];
   const s = suggestion(entry, i - 1, prev);
   const weight = parseNum(before.weight) ?? s?.weight;
-  const reps = parseNum(before.reps) ?? s?.reps;
-  return validWeight(weight) && validReps(reps) ? { weight, reps } : null;
+  const reps = parseNum(before.reps) ?? repsHint(before, s);
+  return validWeight(weight) ? { weight, reps: validReps(reps) ? reps : null } : null;
+}
+
+/** 空欄の回数を補う値。重さを変えたときは前回と同じ回数とは限らないので、補わない。 */
+export function repsHint(set, suggested) {
+  const weight = parseNum(set.weight) ?? suggested?.weight;
+  return suggested && weight === suggested.weight ? suggested.reps : null;
 }
 
 /** 入力と候補から確定値を出す。足りなければ { error, field }。 */
 export function resolveSet(set, suggested, bw) {
   const weight = parseNum(set.weight) ?? suggested?.weight ?? (bw ? 0 : null);
-  const reps = parseNum(set.reps) ?? suggested?.reps ?? null;
+  const reps = parseNum(set.reps) ?? repsHint(set, suggested);
   if (weight === null) return { error: '重量を入力してください', field: 'weight' };
   if (!validWeight(weight)) return { error: '重量は0〜2000の数字で入力してください', field: 'weight' };
-  if (reps === null) return { error: '回数を入力してください', field: 'reps' };
-  if (!validReps(reps)) return { error: '回数は1以上の整数で入力してください', field: 'reps' };
+  if (reps === null) {
+    const changed = suggested && weight !== suggested.weight;
+    return { error: changed ? '重さを変えたので、回数を入力してください' : '回数を入力してください', field: 'reps', weight };
+  }
+  if (!validReps(reps)) return { error: '回数は1以上の整数で入力してください', field: 'reps', weight };
   return { weight, reps };
 }
 
@@ -104,22 +228,13 @@ export function shiftWeights(entry, prev, delta) {
   // 空欄のセットは直前のセットを候補にするため、先に全セットの起点を求めてから書き換える
   const bases = entry.sets.map((set, i) => {
     const typed = parseNum(set.weight);
-    return validWeight(typed) ? typed : suggestion(entry, i, prev)?.weight ?? lastTyped(entry, i) ?? 0;
+    return validWeight(typed) ? typed : suggestion(entry, i, prev)?.weight ?? 0;
   });
   entry.sets.forEach((set, i) => {
     if (set.done) return;
     const next = Math.round(Math.min(2000, Math.max(0, bases[i] + delta)) * 100) / 100;
     if (next !== bases[i]) set.weight = String(next);
   });
-}
-
-// 回数が未入力だと候補は出ないので、重量だけを手前のセットから探す
-function lastTyped(entry, i) {
-  for (let k = i - 1; k >= 0; k--) {
-    const w = parseNum(entry.sets[k].weight);
-    if (validWeight(w)) return w;
-  }
-  return null;
 }
 
 /** 書き出していない記録があり、前回の書き出し（なければ最初の記録）から30日たったか。 */
@@ -132,10 +247,10 @@ export function backupDue(state, now = new Date()) {
 
 const blankSets = n => Array.from({ length: n }, () => ({ weight: '', reps: '', done: false }));
 
-export function addEntry(state, exerciseId, sets) {
+export function addEntry(state, exerciseId, sets, target = null) {
   if (state.active.entries.some(e => e.exerciseId === exerciseId)) return false;
   const n = sets ?? previous(state, exerciseId)?.sets.length ?? 3;
-  state.active.entries.push({ exerciseId, sets: blankSets(n) });
+  state.active.entries.push({ exerciseId, sets: blankSets(n), target, left: null, skipped: false });
   return true;
 }
 
@@ -143,7 +258,11 @@ export function startWorkout(state, template, now = new Date()) {
   state.active = {
     editingId: null, name: template?.name ?? '', startedAt: now.toISOString(), entries: [],
   };
-  for (const item of template?.items ?? []) addEntry(state, item.exerciseId, item.sets);
+  const week = weekOf(state, now);
+  for (const item of template?.items ?? []) {
+    const plan = planFor(item, week);
+    if (plan) addEntry(state, plan.exerciseId, plan.sets, plan.target);
+  }
 }
 
 export function editWorkout(state, id) {
@@ -153,6 +272,7 @@ export function editWorkout(state, id) {
     entries: w.entries.map(e => ({
       exerciseId: e.exerciseId,
       sets: e.sets.map(s => ({ weight: String(s.weight), reps: String(s.reps), done: true })),
+      target: e.target ?? null, left: e.left ?? null, skipped: false,
     })),
   };
 }
@@ -170,6 +290,8 @@ export function finishWorkout(state) {
       exerciseId: e.exerciseId,
       sets: e.sets.filter(s => s.done)
         .map(s => ({ weight: parseNum(s.weight), reps: parseNum(s.reps) })),
+      ...(e.target && { target: e.target }),
+      ...(e.left !== null && e.left !== undefined && { left: e.left }),
     }))
     .filter(e => e.sets.length);
   if (!entries.length) return false;
@@ -205,6 +327,16 @@ export function nextSet(active, exerciseId) {
   return entry ? { entry, index: entry.sets.findIndex(s => !s.done) } : null;
 }
 
+/** セットを終えたあとに開く種目。交互に行う組なら相手へ、残りがあれば同じ種目、なければ次へ。 */
+export function entryAfter(active, entry) {
+  const done = e => e.sets.filter(s => s.done).length;
+  const open = e => done(e) < e.sets.length;
+  const leader = active.entries.find(e => e.target?.pair === entry.exerciseId);
+  const partner = leader ?? active.entries.find(e => e.exerciseId === entry.target?.pair);
+  if (partner && open(partner) && (leader ? done(partner) <= done(entry) : done(partner) < done(entry))) return partner;
+  return open(entry) ? entry : nextSet(active, null)?.entry ?? entry;
+}
+
 const localDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
 export const daysAgo = (iso, now = new Date()) =>
   Math.round((localDay(now) - localDay(new Date(iso))) / 86400000);
@@ -228,6 +360,19 @@ export function longestAgo(state) {
   return tried.reduce((a, b) => (lastDone(state, b.name) < lastDone(state, a.name) ? b : a));
 }
 
+/** 今日の曜日のメニュー。今日もう行っていればnull。 */
+export const todaysTemplate = (state, now = new Date()) => state.templates.find(t => {
+  const last = lastDone(state, t.name);
+  return t.day === now.getDay() && !(last && daysAgo(last, now) === 0);
+}) ?? null;
+
+/** メニュー編集欄の目標回数を数値にする。両方空欄なら目標なし。不正ならundefined。 */
+export function parseGoal(min, max) {
+  const [a, b] = [min, max].map(v => parseNum(v ?? ''));
+  if (a === null && b === null) return { min: null, max: null };
+  return validReps(a) && validReps(b) && a <= b ? { min: a, max: b } : undefined;
+}
+
 /** 保存データ・バックアップの検査。壊れていれば例外を投げ、中途半端には読み込まない。 */
 export function validate(data) {
   const need = (ok, what) => { if (!ok) throw new Error(`データの形式が正しくありません（${what}）`); };
@@ -244,21 +389,40 @@ export function validate(data) {
   const known = new Set([...builtinIds, ...custom.map(e => e.id)]);
   need(known.size === builtinIds.size + custom.length, '種目の重複');
 
+  const validGoal = g => !!g && typeof g === 'object' &&
+    ((g.min === null && g.max === null) || (validReps(g.min) && validReps(g.max) && g.min <= g.max));
+  const validSets = n => Number.isInteger(n) && n >= 1 && n <= 20;
+  const copyGoal = g => ({
+    ...(g.sets !== undefined && { sets: g.sets }), min: g.min, max: g.max,
+    ...(str(g.how) && { how: g.how }), ...(str(g.note) && { note: g.note }), ...(known.has(g.pair) && { pair: g.pair }),
+  });
+  // 記録に付く目標と余力は判定の補助なので、不正なら捨てて重量・回数を優先する
+  const copyTarget = t => (validGoal(t) && validSets(t.sets) && Number.isInteger(t.week) && t.week >= 1
+    ? { ...copyGoal(t), week: t.week } : null);
+  const copyLeft = n => (Number.isInteger(n) && n >= 0 && n <= MAX_LEFT ? n : null);
+
   const templates = data.templates.map(t => {
     need(t && str(t.id) && str(t.name) && Array.isArray(t.items), 'メニュー');
     need(unique(t.items.map(i => i?.exerciseId)), 'メニュー内の重複');
     return {
-      id: t.id, name: t.name, items: t.items.map(i => {
-        need(known.has(i.exerciseId) && Number.isInteger(i.sets) && i.sets >= 1 && i.sets <= 20, 'メニューの種目');
-        return { exerciseId: i.exerciseId, sets: i.sets };
+      id: t.id, name: t.name,
+      ...(Number.isInteger(t.day) && t.day >= 0 && t.day <= 6 && { day: t.day }),
+      items: t.items.map(i => {
+        need(known.has(i.exerciseId), 'メニューの種目');
+        if (i.early || i.late) {
+          need((!i.early || validGoal(i.early)) && (!i.late || (validGoal(i.late) && validSets(i.late.sets))), 'メニューの目標');
+          return { exerciseId: i.exerciseId, early: i.early ? copyGoal({ ...i.early, sets: undefined }) : null, late: i.late ? copyGoal(i.late) : null };
+        }
+        need(validSets(i.sets), 'メニューの種目');
+        return { exerciseId: i.exerciseId, sets: i.sets, ...(i.max && validGoal(i) && { min: i.min, max: i.max }) };
       }),
     };
   });
-  const entriesOf = (owner, mapSet) => {
+  const entriesOf = (owner, mapSet, extra) => {
     need(Array.isArray(owner.entries) && unique(owner.entries.map(e => e?.exerciseId)), '記録の種目');
     return owner.entries.map(e => {
       need(known.has(e.exerciseId) && Array.isArray(e.sets), '記録の種目');
-      return { exerciseId: e.exerciseId, sets: e.sets.map(mapSet) };
+      return { exerciseId: e.exerciseId, sets: e.sets.map(mapSet), ...extra(copyTarget(e.target), copyLeft(e.left), e) };
     });
   };
   const workouts = data.workouts.map(w => {
@@ -267,7 +431,7 @@ export function validate(data) {
       id: w.id, name: w.name, startedAt: w.startedAt, entries: entriesOf(w, s => {
         need(s && validWeight(s.weight) && validReps(s.reps), '重量・回数');
         return { weight: s.weight, reps: s.reps };
-      }),
+      }, (target, left) => ({ ...(target && { target }), ...(left !== null && { left }) })),
     };
   }).sort((x, y) => (x.startedAt < y.startedAt ? 1 : -1));
   need(unique(workouts.map(w => w.id)) && unique(templates.map(t => t.id)), 'IDの重複');
@@ -280,12 +444,16 @@ export function validate(data) {
       need(s && str(s.weight) && str(s.reps), '入力中のセット');
       const done = !!s.done && validWeight(parseNum(s.weight)) && validReps(parseNum(s.reps));
       return { weight: s.weight, reps: s.reps, done };
-    }),
+    }, (target, left, e) => ({ target, left, skipped: !!e.skipped })),
   }) : null;
 
   // 後から加えた項目。古いデータにはなく、欠けても記録には影響しないので、不正なら初期値に戻す
   const steps = Object.fromEntries(
     Object.entries(data.steps ?? {}).filter(([id, step]) => known.has(id) && STEPS.includes(step)));
   const lastExportAt = date(data.lastExportAt) ? data.lastExportAt : null;
-  return { version: 1, custom, templates, workouts, active, steps, lastExportAt };
+  // 4日メニューを入れる前のデータには、一度だけ先頭に足す。消したあとに戻ってこないよう、有無はprogramで判断する
+  if (!data.program) templates.unshift(...programTemplates(custom));
+  const start = data.program?.start;
+  const program = { start: isDay(start) ? start : null };
+  return { version: 1, custom, templates, workouts, active, steps, lastExportAt, program };
 }

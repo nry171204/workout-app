@@ -16,7 +16,7 @@ body {
 ::selection { background: var(--act); color: var(--on-act); }
 .num { font-family: Num, system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; font-variant-numeric: tabular-nums; }
 main { max-width: 560px; margin: 0 auto; padding: 0 16px calc(88px + env(safe-area-inset-bottom)); }
-body.docked main { padding-bottom: calc(184px + env(safe-area-inset-bottom)); }
+body.docked main { padding-bottom: calc(216px + env(safe-area-inset-bottom)); }
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: 22px; line-height: 1.35; }
 h2 { font-size: 17px; line-height: 1.4; overflow-wrap: anywhere; }
@@ -112,12 +112,33 @@ button.fold { width: 100%; min-height: 64px; padding: 10px 16px; border: 0; back
 .extra .between { padding: 0 0 10px; font-size: 15px; }
 .extra select { width: 120px; }
 
+.goal { padding: 0 16px 8px; font-size: 14px; line-height: 1.5; color: var(--sub); }
+.goal strong { color: var(--ink); font-size: 16px; }
+.goal span { display: block; }
+.advice { margin: 0 12px 10px; padding: 8px 12px; border-radius: 10px; border: 1.5px solid var(--line); font-size: 13px; line-height: 1.45; }
+.advice strong { display: block; font-size: 17px; }
+.advice.up { background: var(--act); border-color: var(--act); color: var(--on-act); }
+.left { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.left button { min-height: 52px; padding: 4px; font-size: 22px; }
+.left [aria-pressed=true] { background: var(--done); border-color: var(--done); color: var(--on-done); }
+.answer { padding: 8px 12px 4px; }
+.answer .sub { display: block; margin: 0 4px 4px; }
+
 /* 次のセット: 親指の届く位置に固定 */
 #dock { position: fixed; inset: auto 0 calc(60px + env(safe-area-inset-bottom)); z-index: 2; display: flex; align-items: center; gap: 12px; min-height: 84px; padding: 12px max(16px, calc(50vw - 264px)); background: var(--strong); color: var(--on-strong); }
 #dock .where { font-size: 14px; line-height: 1.35; color: var(--strong-sub); }
+.keep { display: inline-block; }
 #dock strong { font-size: 18px; line-height: 1.3; }
 #dock strong.num { font-size: 27px; line-height: 1.15; font-weight: 600; }
+#dock.asking { display: block; padding-block: 8px 12px; }
+#dock.asking .left { margin-top: 6px; }
+#dock .left button { background: var(--dock-act); border-color: var(--dock-act); color: var(--on-dock-act); }
+.skip { background: none; border-color: transparent; color: var(--strong-sub); padding-inline: 4px; }
 .do { min-width: 116px; min-height: 60px; font-size: 18px; background: var(--dock-act); border-color: var(--dock-act); color: var(--on-dock-act); }
+
+.program { margin: 0 4px 12px; }
+.program h2 { font-size: 20px; }
+input[type=date] { -webkit-appearance: none; appearance: none; min-width: 0; text-align: left; }
 
 /* 履歴・メニュー */
 .past h3 { font-size: 16px; line-height: 1.3; }
@@ -130,6 +151,11 @@ button.fold { width: 100%; min-height: 64px; padding: 10px 16px; border: 0; back
 .items { list-style: none; margin: 6px 0 0; padding: 0; font-size: 15px; color: var(--sub); }
 .items li { display: flex; justify-content: space-between; gap: 12px; }
 .items span:last-child { flex: none; }
+#view h3 + .sub { margin: 0 0 6px; }
+.card > .row ~ h3 { font-size: 15px; margin-top: 14px; }
+.goal-edit { font-size: 15px; }
+.goal-edit input { width: 64px; text-align: center; font-size: 20px; }
+.goal-edit span { flex: 1; }
 .count { min-width: 64px; text-align: center; font-size: 18px; }
 .card > .row + .row { margin-top: 10px; }
 .card p { margin: 4px 0 12px; }
