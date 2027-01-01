@@ -1,6 +1,9 @@
 // データの形と計算だけを置く。画面(DOM)には触れないので、そのままテストできる。
 
 export const KEY = 'workout-app';
+export const STEPS = [0.5, 1, 1.25, 2, 2.5, 5, 10];
+export const DEFAULT_STEP = 2.5;
+export const BACKUP_DAYS = 30;
 export const PARTS = ['胸', '背中', '脚', '肩', '腕', '腹', 'その他'];
 
 // bw: 自重種目。重量は「追加した重さ」として扱い、空欄なら0とみなす。
@@ -40,6 +43,8 @@ export function initialState() {
     ],
     workouts: [],
     active: null,
+    steps: {}, // 種目ごとの重量の刻み。未設定ならDEFAULT_STEP
+    lastExportAt: null,
   };
 }
 
@@ -90,6 +95,39 @@ export function resolveSet(set, suggested, bw) {
   if (reps === null) return { error: '回数を入力してください', field: 'reps' };
   if (!validReps(reps)) return { error: '回数は1以上の整数で入力してください', field: 'reps' };
   return { weight, reps };
+}
+
+export const stepOf = (state, exerciseId) => state.steps[exerciseId] ?? DEFAULT_STEP;
+
+/** 完了していないセットの重量をまとめて増減する。空欄なら候補の値を起点にする。 */
+export function shiftWeights(entry, prev, delta) {
+  // 空欄のセットは直前のセットを候補にするため、先に全セットの起点を求めてから書き換える
+  const bases = entry.sets.map((set, i) => {
+    const typed = parseNum(set.weight);
+    return validWeight(typed) ? typed : suggestion(entry, i, prev)?.weight ?? lastTyped(entry, i) ?? 0;
+  });
+  entry.sets.forEach((set, i) => {
+    if (set.done) return;
+    const next = Math.round(Math.min(2000, Math.max(0, bases[i] + delta)) * 100) / 100;
+    if (next !== bases[i]) set.weight = String(next);
+  });
+}
+
+// 回数が未入力だと候補は出ないので、重量だけを手前のセットから探す
+function lastTyped(entry, i) {
+  for (let k = i - 1; k >= 0; k--) {
+    const w = parseNum(entry.sets[k].weight);
+    if (validWeight(w)) return w;
+  }
+  return null;
+}
+
+/** 書き出していない記録があり、前回の書き出し（なければ最初の記録）から30日たったか。 */
+export function backupDue(state, now = new Date()) {
+  const [newest] = state.workouts;
+  const last = state.lastExportAt;
+  if (!newest || (last && newest.startedAt <= last)) return false;
+  return now - new Date(last ?? state.workouts.at(-1).startedAt) >= BACKUP_DAYS * 86400000;
 }
 
 const blankSets = n => Array.from({ length: n }, () => ({ weight: '', reps: '', done: false }));
@@ -204,5 +242,10 @@ export function validate(data) {
       return { weight: s.weight, reps: s.reps, done };
     }),
   }) : null;
-  return { version: 1, custom, templates, workouts, active };
+
+  // 後から加えた項目。古いデータにはなく、欠けても記録には影響しないので、不正なら初期値に戻す
+  const steps = Object.fromEntries(
+    Object.entries(data.steps ?? {}).filter(([id, step]) => known.has(id) && STEPS.includes(step)));
+  const lastExportAt = date(data.lastExportAt) ? data.lastExportAt : null;
+  return { version: 1, custom, templates, workouts, active, steps, lastExportAt };
 }

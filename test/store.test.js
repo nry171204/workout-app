@@ -98,6 +98,49 @@ test('壊れたデータは読み込まない', () => {
   for (const b of broken) assert.throws(() => S.validate(b));
 });
 
+test('±: 未完了のセットだけを、それぞれの値から一度ずつ動かす', () => {
+  const prev = { sets: [{ weight: 60, reps: 10 }, { weight: 65, reps: 8 }] };
+  const blank = () => ({ weight: '', reps: '', done: false });
+  const entry = { sets: [{ weight: '60', reps: '10', done: true }, blank(), blank()] };
+  S.shiftWeights(entry, prev, 2.5);
+  assert.deepEqual(entry.sets.map(s => s.weight), ['60', '67.5', '67.5']);
+  S.shiftWeights(entry, prev, -1.25);
+  assert.deepEqual(entry.sets.map(s => s.weight), ['60', '66.25', '66.25']);
+});
+
+test('±: 前回がなければ入力済みの重量から、0より下には下げない', () => {
+  const entry = { sets: ['20', '', ''].map(weight => ({ weight, reps: '', done: false })) };
+  S.shiftWeights(entry, null, 2.5);
+  assert.deepEqual(entry.sets.map(s => s.weight), ['22.5', '22.5', '22.5']);
+  const empty = { sets: [{ weight: '', reps: '', done: false }] };
+  S.shiftWeights(empty, null, -2.5);
+  assert.equal(empty.sets[0].weight, '');
+});
+
+test('書き出しのお知らせは、未書き出しの記録があり30日たったときだけ', () => {
+  const s = S.validate(withHistory()); // 新しい順に並べ直す。最初が12/10、最新が12/25
+  const at = d => new Date(`${d}T10:00:00.000Z`);
+  assert.equal(S.backupDue(S.initialState(), at('2027-06-01')), false);
+  assert.equal(S.backupDue(s, at('2027-01-08')), false);
+  assert.equal(S.backupDue(s, at('2027-01-09')), true);
+  s.lastExportAt = '2026-12-22T10:00:00.000Z';
+  assert.equal(S.backupDue(s, at('2027-01-20')), false);
+  assert.equal(S.backupDue(s, at('2027-01-21')), true);
+  s.lastExportAt = '2026-12-26T10:00:00.000Z';
+  assert.equal(S.backupDue(s, at('2027-06-01')), false);
+});
+
+test('初版のデータも読める。刻みの不正な値は既定に戻す', () => {
+  const { steps, lastExportAt, ...old } = withHistory();
+  const s = S.validate(old);
+  assert.equal(s.workouts.length, 3);
+  assert.equal(S.stepOf(s, 'bench'), 2.5);
+  assert.equal(S.backupDue(s, new Date('2026-12-26T00:00:00Z')), false);
+  const t = S.validate({ ...old, steps: { bench: 1, squat: -3, unknown: 1 }, lastExportAt: 'x' });
+  assert.deepEqual(t.steps, { bench: 1 });
+  assert.equal(t.lastExportAt, null);
+});
+
 test('sw.jsのVERSIONが配信ファイルと一致する（違えば npm run stamp）', () => {
   assert.equal(readSw().match(/const VERSION = '(.*?)'/)[1], expectedVersion());
 });

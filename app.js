@@ -73,6 +73,10 @@ function recordView() {
   const start = t => { S.startWorkout(state, t); commit(); scrollTo(0, 0); };
   return [
     h('h1', null, '今日のトレーニング'),
+    S.backupDue(state) && h('section', { className: 'card notice' },
+      h('h2', null, `記録を${S.BACKUP_DAYS}日以上書き出していません`),
+      h('p', { className: 'sub' }, '端末の故障や機種変更に備えて、ファイルに保存してください。'),
+      button('書き出す', exportData, 'main')),
     state.templates.map(t => h('section', { className: 'card row' },
       h('div', { className: 'grow' },
         h('h2', null, t.name),
@@ -128,6 +132,7 @@ function entryCard(entry) {
     h('div', { className: 'sets' },
       ['', prev ? `前回 ${shortDate(prev.startedAt)}` : '前回', ex.bw ? '追加kg' : 'kg', '回', '完了'].map(t => h('div', { className: 'head' }, t)),
       entry.sets.flatMap((set, i) => setRow(entry, set, i, ex, prev))),
+    stepper(entry, ex, prev),
     h('div', { className: 'row' },
       button('セットを追加', () => { entry.sets.push({ weight: '', reps: '', done: false }); commit(); }, 'plain'),
       button('セットを削除', () => {
@@ -135,6 +140,22 @@ function entryCard(entry) {
         if ((last.done || last.weight || last.reps) && !confirm('入力済みのセットを削除しますか？')) return;
         entry.sets.pop(); commit();
       }, 'plain', { disabled: entry.sets.length < 2 })));
+}
+
+function stepper(entry, ex, prev) {
+  const step = S.stepOf(state, ex.id);
+  const disabled = entry.sets.every(s => s.done);
+  const shift = (sign, mark, word) => button(`${mark}${step}`, () => {
+    S.shiftWeights(entry, prev, sign * step); commit();
+  }, '', { id: `${ex.id}-${word}`, disabled, 'aria-label': `${ex.name}の残りのセットを${step}kg${word}` });
+  return h('div', { role: 'group', 'aria-label': `${ex.name}の重量の調整` },
+    h('div', { className: 'sub' }, '残りのセットの重量をまとめて変更'),
+    h('div', { className: 'stepper' },
+      shift(-1, '−', '下げる'), shift(1, '＋', '上げる'),
+      h('select', {
+        id: `${ex.id}-step`, 'aria-label': `${ex.name}の重量の刻み`,
+        onchange: e => { state.steps[ex.id] = Number(e.target.value); commit(); },
+      }, S.STEPS.map(n => h('option', { value: String(n), selected: n === step }, `${n}kg刻み`)))));
 }
 
 function setRow(entry, set, i, ex, prev) {
@@ -308,13 +329,16 @@ function historyView() {
 
 /* ---------- 設定 ---------- */
 
-async function exportData() {
+function exportData() {
   const d = new Date();
+  state.lastExportAt = d.toISOString();
   const stamp = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
   const file = new File([JSON.stringify(state, null, 2)], `workout-${stamp}.json`, { type: 'application/json' });
   const url = URL.createObjectURL(file);
   h('a', { href: url, download: file.name }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
+  // 保存画面で取り消されたかどうかはアプリから分からないので、利用者に確認を促す
+  commit('ファイルが保存されたか確認してください');
 }
 
 async function importData(e) {
@@ -329,7 +353,7 @@ async function importData(e) {
   }
   if (!confirm(`今の記録${state.workouts.length}件を、ファイルの${next.workouts.length}件に置き換えますか？`)) return;
   const old = state;
-  state = next;
+  state = { ...next, lastExportAt: new Date().toISOString() }; // 読み込んだ内容はファイルに残っている
   draft = null;
   if (!save()) { state = old; return; }
   render();
@@ -343,6 +367,7 @@ function settingsView() {
     h('section', { className: 'card' },
       h('h2', null, 'バックアップ'),
       h('p', { className: 'sub' }, '記録はこの端末のブラウザにだけ保存されます。機種変更やブラウザのデータ削除で消えるため、定期的に書き出してください。'),
+      h('p', { className: 'sub' }, `最後の書き出し: ${state.lastExportAt ? dateText(state.lastExportAt) : '記録なし'}`),
       button('書き出す', exportData, 'main wide'),
       button('ファイルから読み込む', () => file.click(), 'wide'), file),
     h('section', { className: 'card' },
@@ -359,7 +384,7 @@ function settingsView() {
           button('削除', () => {
             if (S.isExerciseUsed(state, ex.id) || draft?.items.some(i => i.exerciseId === ex.id)) return toast('記録かメニューで使っているため削除できません');
             if (!confirm(`「${ex.name}」を削除しますか？`)) return;
-            state.custom = state.custom.filter(x => x !== ex); commit();
+            state.custom = state.custom.filter(x => x !== ex); delete state.steps[ex.id]; commit();
           }, 'plain danger', { 'aria-label': `${ex.name}を削除` }))))
         : h('p', { className: 'sub' }, '種目を選ぶ画面で追加した種目が、ここに表示されます。')),
   ];

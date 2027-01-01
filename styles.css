@@ -59,6 +59,11 @@ label.check { display: flex; align-items: center; gap: 10px; min-height: 44px; m
 .tick { min-height: 48px; padding: 0; font-size: 20px; color: var(--sub); }
 .tick[aria-pressed=true] { background: var(--done); border-color: var(--done); color: var(--card); }
 
+.stepper { display: grid; grid-template-columns: 1fr 1fr minmax(112px, 1.3fr); gap: 8px; margin: 4px 0 8px; font-variant-numeric: tabular-nums; }
+.stepper > * { min-height: 48px; padding-inline: 6px; }
+.stepper button { font-size: 18px; }
+.notice { border-color: var(--main); }
+
 .bar { position: sticky; top: 0; z-index: 1; background: var(--bg); margin: 0 -16px 12px; padding: calc(8px + env(safe-area-inset-top)) 16px 8px; border-bottom: 1px solid var(--line); }
 main.session { padding-top: 0; }
 .bar h1 { font-size: 18px; margin: 0; }
