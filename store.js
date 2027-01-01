@@ -93,6 +93,19 @@ export function isDay(text) {
   return !!m && dayText(new Date(+m[1], m[2] - 1, +m[3])) === text;
 }
 
+// 初版に入っていた例。マシンやケーブルの種目を含むため、今は配らない
+const OLD_SAMPLES = {
+  胸の日: ['bench', 'incline-db', 'pushdown'],
+  背中の日: ['lat-pull', 'cable-row', 'curl'],
+  脚の日: ['squat', 'leg-press', 'leg-curl'],
+};
+/** 初版の例のまま、名前も中身も変えていないメニューか。 */
+const isOldSample = t => {
+  const ids = Object.hasOwn(OLD_SAMPLES, t.name) ? OLD_SAMPLES[t.name] : [];
+  return t.items.length > 0 && t.items.length === ids.length &&
+    t.items.every((i, n) => i.exerciseId === ids[n] && i.sets === 3 && !i.max);
+};
+
 /** 開始日から数えた週（1から）。開始日が未設定か未来なら1週目とする。 */
 export function weekOf(state, at = new Date()) {
   if (!state.program.start) return 1;
@@ -153,7 +166,9 @@ export function initialState() {
     active: null,
     steps: {}, // 種目ごとの重量の刻み。未設定ならDEFAULT_STEP
     lastExportAt: null,
-    program: { start: null }, // 4日メニューの開始日（YYYY-MM-DD）。項目自体がなければ、メニューを未追加の旧データ
+    // start: 4日メニューの開始日（YYYY-MM-DD）。program自体がなければ、メニューを未追加の旧データ
+    // samplesRemoved: 初版の例を外し終えたか
+    program: { start: null, samplesRemoved: true },
   };
 }
 
@@ -454,6 +469,8 @@ export function validate(data) {
   // 4日メニューを入れる前のデータには、一度だけ先頭に足す。消したあとに戻ってこないよう、有無はprogramで判断する
   if (!data.program) templates.unshift(...programTemplates(custom));
   const start = data.program?.start;
-  const program = { start: isDay(start) ? start : null };
-  return { version: 1, custom, templates, workouts, active, steps, lastExportAt, program };
+  const program = { start: isDay(start) ? start : null, samplesRemoved: true };
+  // 例を外すのも一度だけ。あとから同じ内容で作ったメニューは残す
+  const kept = data.program?.samplesRemoved ? templates : templates.filter(t => !isOldSample(t));
+  return { version: 1, custom, templates: kept, workouts, active, steps, lastExportAt, program };
 }

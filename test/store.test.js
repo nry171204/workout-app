@@ -7,7 +7,8 @@ const workout = (id, startedAt, exerciseId, ...sets) => ({
   id, name: '', startedAt, entries: [{ exerciseId, sets: sets.map(([weight, reps]) => ({ weight, reps })) }],
 });
 const plain = (name, ...ids) => ({ id: name, name, items: ids.map(exerciseId => ({ exerciseId, sets: 3 })) });
-const samples = () => [plain('胸の日', 'bench', 'incline-db', 'pushdown'), plain('背中の日', 'lat-pull'), plain('脚の日', 'squat')];
+const samples = () => [plain('胸の日', 'bench', 'incline-db', 'pushdown'),
+  plain('背中の日', 'lat-pull', 'cable-row', 'curl'), plain('脚の日', 'squat', 'leg-press', 'leg-curl')];
 const withSamples = () => ({ ...S.initialState(), templates: samples() });
 const withHistory = () => ({
   ...withSamples(),
@@ -257,20 +258,63 @@ test('開始すると、その週の目標が記録に付く', () => {
   assert.deepEqual(s.active.entries[0].target, { sets: 4, min: 6, max: 10, week: 5 });
 });
 
-test('旧データには4日分を先頭に足し、記録と今あるメニューは残す', () => {
+const DAYS = ['月 上半身A', '火 下半身A', '木 上半身B', '金 下半身B'];
+const names = s => s.templates.map(t => t.name);
+
+test('旧データには4日分を先頭に足し、記録と自分で作った・直したメニューは残す', () => {
   const { program, ...old } = withHistory();
   old.custom = [{ id: 'mine', name: 'ワンハンドダンベルロウ', part: '背中', bw: false }];
   old.templates[0].items[0].sets = 5;
+  old.templates.push(plain('自作', 'lat-pull'));
   const s = S.validate(old);
-  assert.deepEqual(s.templates.map(t => t.name), ['月 上半身A', '火 下半身A', '木 上半身B', '金 下半身B', '胸の日', '背中の日', '脚の日']);
-  assert.deepEqual(s.templates.slice(4), old.templates);
+  assert.deepEqual(names(s), [...DAYS, '胸の日', '自作']);
+  assert.deepEqual(s.templates.slice(4), [old.templates[0], old.templates[3]]);
   assert.equal(s.workouts.length, 3);
   // 同じ名前で自分で追加した種目があれば、そちらを使い、一覧でも重複させない
   assert.equal(s.templates[0].items[1].exerciseId, 'mine');
   assert.equal(S.exercises(s).filter(e => e.name === 'ワンハンドダンベルロウ').length, 1);
   // 消したあとに読み直しても戻らない
   s.templates = s.templates.slice(4);
+  assert.equal(S.validate(JSON.parse(JSON.stringify(s))).templates.length, 2);
+});
+
+test('初版の例は、4日メニュー追加済みの端末からも外れる。記録は残る', () => {
+  const s = withHistory();
+  s.templates = [...S.initialState().templates, ...samples()];
+  s.program = { start: '2027-01-04' };
+  s.workouts.push({ ...workout('m', '2026-12-26T10:00:00.000Z', 'lat-pull', [50, 10]), name: '背中の日' });
+  const next = S.validate(s);
+  assert.deepEqual(names(next), DAYS);
+  assert.equal(next.program.start, '2027-01-04');
+  assert.equal(next.workouts.length, 4);
+  assert.deepEqual(S.previous(next, 'lat-pull').sets, [{ weight: 50, reps: 10 }]);
+});
+
+test('初版の例でも、どこか直してあれば残す', () => {
+  const edits = [
+    t => { t.name = '胸'; }, t => { t.items[1].sets = 4; }, t => { t.items.reverse(); },
+    t => { t.items.pop(); }, t => { t.items.push({ exerciseId: 'fly', sets: 3 }); },
+    t => { Object.assign(t.items[0], { min: 8, max: 10 }); },
+  ];
+  for (const edit of edits) {
+    const s = { ...withSamples(), program: { start: null } };
+    edit(s.templates[0]);
+    const kept = S.validate(s).templates;
+    assert.deepEqual(kept, [s.templates[0]], edit.toString());
+  }
+});
+
+test('外すのは一度だけ。あとから同じ内容で作ったメニューは残る', () => {
+  const s = S.validate({ ...withSamples(), program: { start: null } });
+  assert.equal(s.templates.length, 0);
+  s.templates = samples();
   assert.equal(S.validate(JSON.parse(JSON.stringify(s))).templates.length, 3);
+});
+
+test('配るメニューは、マシンとケーブルを使わない', () => {
+  const machines = ['chest-press', 'fly', 'lat-pull', 'cable-row', 'leg-press', 'leg-ext', 'leg-curl', 'pushdown'];
+  const used = S.initialState().templates.flatMap(t => t.items.map(i => i.exerciseId));
+  assert.deepEqual(used.filter(id => machines.includes(id)), []);
 });
 
 test('今日の曜日のメニュー。終えた日と休みの日はなし', () => {
