@@ -146,8 +146,9 @@ button.fold { width: 100%; min-height: 64px; padding: 10px 16px; border: 0; back
 #dock strong.num { font-size: 27px; line-height: 1.15; font-weight: 600; }
 #dock .left { margin-top: 2px; }
 #dock .left button { background: var(--dock-act); border-color: var(--dock-act); color: var(--on-dock-act); }
-.value { display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; }
-#dock .alter { min-height: 44px; margin: -6px 0; padding: 0 2px; border: 0; background: none; font-size: 14px; color: var(--strong-sub); text-decoration: underline; text-underline-offset: 4px; }
+#dock .same { flex-direction: column; gap: 0; line-height: 1.05; outline: 2px solid var(--on-strong); outline-offset: 1px; }
+#dock .same:focus-visible { outline-width: 4px; }
+.same small { font-size: 12px; }
 .skip { background: none; border-color: transparent; color: var(--strong-sub); padding-inline: 4px; }
 .do { min-width: 116px; min-height: 60px; font-size: 18px; background: var(--dock-act); border-color: var(--dock-act); color: var(--on-dock-act); }
 

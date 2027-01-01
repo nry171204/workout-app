@@ -129,10 +129,9 @@ const exName = id => S.findExercise(state, id).name;
 let openId;       // 開いている種目。undefinedなら最初の未完了、nullなら全部閉じている
 let moreId = null; // 「その他の変更」を開いている種目
 let justDone = null; // 直前に完了したセット（✓を一度だけ動かすため）
-let picking = null; // 回数を選び直しているセット
 let dockedAt = -Infinity;
 
-const resetSession = () => { openId = undefined; moreId = null; justDone = null; picking = null; };
+const resetSession = () => { openId = undefined; moreId = null; justDone = null; };
 
 function weekStrip() {
   const days = S.weekDays(state);
@@ -238,7 +237,7 @@ function sessionView() {
   const open = openEntry();
   return [
     header(a.name || 'トレーニング',
-      h('p', null, `${a.editingId ? `${dateText(a.startedAt)}を編集中・` : ''}${done}/${total}セット完了`),
+      h('p', null, `${a.editingId ? `${dateText(a.startedAt)}を編集中・` : ''}${done}/${total}セット完了`, h('span', { id: 'elapsed' }, elapsedText())),
       h('div', { className: 'segments', 'aria-hidden': 'true' },
         a.entries.map(e => h('span', null, e.sets.map(s => h('i', { className: s.done ? 'on' : '' }))))),
       button(a.editingId ? '保存' : '終了', finish, 'end')),
@@ -255,6 +254,14 @@ function sessionView() {
       commitWithUndo(a.editingId ? '編集をやめました' : '記録せずにやめました', () => { state.active = null; resetSession(); });
     }, 'plain danger wide'),
   ];
+}
+
+function elapsedText() {
+  const minutes = state.active && S.elapsedMinutes(state.active);
+  return minutes === null ? '' : `・${minutes}分${minutes >= 60 ? '（目安60分）' : '経過'}`;
+}
+function tickClock() {
+  if ($('elapsed')) $('elapsed').textContent = elapsedText();
 }
 
 function finish() {
@@ -292,7 +299,6 @@ function completeSet(entry, i) {
   }
   Object.assign(set, { auto: S.parseNum(set.reps) === null, weight: String(r.weight), reps: String(r.reps), done: true });
   if (!set.warm) S.dropSkippedWarm(entry);
-  picking = null;
   if (document.activeElement?.matches('input')) document.activeElement.blur(); // キーボードを閉じ、下の完了ボタンを見せる
   openId = ex.id;
   justDone = set;
@@ -318,13 +324,13 @@ const kg = w => `${w}kg`;
 function adviceText(a) {
   if (a.kind !== 'keep') {
     const up = a.kind === 'up';
-    const size = a.weight !== null ? kg(a.weight) : a.delta !== null ? `${up ? '+' : '−'}${kg(Math.abs(a.delta))}` : `（${up ? '次に重い' : '軽い'}ダンベル）`;
-    const change = a.from !== null && a.weight !== null ? `（${kg(a.from)}→${kg(a.weight)}）` : '';
+    const size = a.weight !== null ? S.weightText(a.weight) : a.delta !== null ? `${up ? '+' : '−'}${kg(Math.abs(a.delta))}` : `（${up ? '次に重い' : '軽い'}ダンベル）`;
+    const change = a.from !== null && a.weight !== null ? `（${S.weightText(a.from)}→${S.weightText(a.weight)}）` : '';
     return [`${up ? '上げる' : '下げる'}${a.delta === null ? '' : ' '}${size}`, up
       ? `前回は全セット上限まででき、余力もありました${change}`
       : `前回は回数の下限に届かないセットが多かったので、届きそうな重さの目安です${change}`];
   }
-  return [`据え置き${a.weight === null ? '' : ` ${kg(a.weight)}`}`, {
+  return [`据え置き${a.weight === null ? '' : ` ${S.weightText(a.weight)}`}`, {
     reps: '同じ重さで、全セットが回数の上限に届くまで増やします',
     hard: '回数は上限に届きましたが、余力が目安より少なめでした',
     unknown: '回数は上限に届きましたが、余力が未入力でした',
@@ -384,29 +390,34 @@ function renderDock() {
   const { entry, index } = next;
   const ex = S.findExercise(state, entry.exerciseId);
   const set = entry.sets[index];
-  const before = S.suggestion(entry, index, S.basis(state, entry).plan);
+  const { prev, plan } = S.basis(state, entry);
+  const before = S.suggestion(entry, index, plan);
   const target = set.warm ? null : entry.target;
   const r = S.resolveSet(set, before, ex.bw);
   const where = `${ex.name} ${setName(entry, index)}`;
   const title = h('div', { className: 'where' }, where, target && ['・', h('span', { className: 'keep' }, `目標${S.goalText(target)}`)]);
-  const choices = S.repChoices(target, before);
-  if (choices && ((r.field === 'reps' && S.parseNum(set.reps) === null) || (!r.error && picking === set))) {
-    // 重さは決まっていて、回数だけを選べばよいとき
+  // 印を付ける回数。入力済みならその値、なければ前回（前回にないセットなら直前のセット）の回数
+  const typed = S.parseNum(set.reps);
+  const usual = typed ?? S.repsHint(set, before);
+  // 重さを変えて印が付かないときも、目標がなければ前の回数のあたりを並べる
+  const near = (typed === null ? usual : null) ?? (target?.max ? null : before?.last?.reps ?? before?.reps);
+  const choices = r.weight === undefined ? null : S.repChoices(target, near);
+  if (choices && (typed === null || choices.includes(typed))) {
+    const mark = typed !== null ? '入力' : S.lastTime(entry, index, prev) ? '前回' : '直前';
     dock.classList.add('asking');
     dock.replaceChildren(
       title,
       h('div', { className: 'row' },
-        h('strong', { className: 'grow' }, `${ex.bw && !r.weight ? '自重' : kg(r.weight)}は何回？`),
+        h('strong', { className: 'grow' }, `${S.weightText(r.weight, ex.bw)}で何回？`),
         button('ほかの回数', () => focusField(entry, index, 'reps'), 'skip')),
       h('div', { className: 'left', role: 'group', 'aria-label': `${where}の回数` }, choices.map(n =>
-        button(String(n), once(() => { S.typeInto(set, 'reps', String(n)); completeSet(entry, index); }), 'num', { 'aria-label': `${n}回で完了` }))));
+        button([String(n), n === usual && h('small', null, mark)], once(() => { S.typeInto(set, 'reps', String(n)); completeSet(entry, index); }),
+          `num ${n === usual ? 'same' : ''}`, { 'aria-label': n === usual ? `${n}${mark}${mark === '入力' ? 'した' : 'と同じ'}回数で完了` : `${n}回で完了` }))));
     return;
   }
   dock.replaceChildren(title, h('div', { className: 'row' },
-    h('div', { className: 'grow' },
-      r.error ? h('strong', null, r.field === 'weight' ? '重量と回数を入力' : `${kg(r.weight)}・回数を入力`)
-        : h('div', { className: 'value' }, h('strong', { className: 'num' }, S.formatSet(r, ex.bw).replace('×', ' × ')),
-          choices && button('回数を変える', () => { picking = set; renderDock(); }, 'alter'))),
+    r.error ? h('strong', { className: 'grow' }, r.field === 'weight' ? '重量と回数を入力' : `${S.weightText(r.weight, ex.bw)}・回数を入力`)
+      : h('strong', { className: 'grow num' }, S.formatSet(r, ex.bw).replace('×', ' × ')),
     button(r.error ? '入力' : [icon('check'), '完了'], once(() => completeSet(entry, index)), 'do', { id: 'dock-do', 'aria-label': `${r.error ? '入力' : '完了'}: ${where}` })));
 }
 
@@ -422,22 +433,22 @@ function adviceBlock(entry, advice) {
   const [title, reason] = adviceText(advice);
   const canSwitch = advice.kind !== 'keep' && !state.active.editingId && S.mainSets(entry).some(s => !s.done);
   const label = entry.follow
-    ? (advice.from === null ? '前回の重さでやる' : `前回の${kg(advice.from)}でやる`)
-    : (advice.weight !== null ? `${kg(advice.weight)}にする` : '重さを変える');
+    ? (advice.from === null ? '前回の重さでやる' : `前回の${S.weightText(advice.from)}でやる`)
+    : (advice.weight !== null ? `${S.weightText(advice.weight)}にする` : '重さを変える');
   return h('div', { className: `advice ${advice.kind}` }, h('strong', null, title), h('span', null, reason),
-    canSwitch && button(label, () => { S.setFollow(entry, !entry.follow); picking = null; commit(); }, `apply ${entry.follow ? 'quiet' : ''}`));
+    canSwitch && button(label, () => { S.setFollow(entry, !entry.follow); commit(); }, `apply ${entry.follow ? 'quiet' : ''}`));
 }
 
 function entryCard(entry, open) {
   const ex = S.findExercise(state, entry.exerciseId);
-  const { prev, advice, plan } = S.basis(state, entry);
+  const { prev, advice, plan, guide } = S.basis(state, entry);
   const finished = entry.sets.every(s => s.done);
   const doneSets = finishedSets(entry);
   const graded = S.isGraded(state, entry);
   const t = entry.target;
   const summary = doneSets.length ? S.formatSets(doneSets, ex.bw) : [
     `${S.mainSets(entry).length}セット${t ? ` ${S.goalText(t)}` : ''}`,
-    advice ? adviceText(advice)[0] : prev && `前回 ${S.formatSets(prev.sets, ex.bw)}`,
+    advice ? adviceText(advice)[0] : prev ? `前回 ${S.formatSets(prev.sets, ex.bw)}` : guide?.label && `目安 ${guide.label}`,
   ].filter(Boolean).join('・');
   const partner = state.active.entries.find(e => e.exerciseId === t?.pair || (e.target?.pair === ex.id));
   return h('section', { className: `card entry ${open ? 'open' : ''} ${finished ? 'finished' : ''}` },
@@ -452,6 +463,8 @@ function entryCard(entry, open) {
         h('strong', null, `目標 ${S.goalText(t)}`), graded && h('span', null, `余力の目安 ${S.effortText(t.week)}`),
         t.note && h('span', null, t.note), partner && h('span', null, `${exName(partner.exerciseId)}と1セットずつ交互`)),
       advice && adviceBlock(entry, advice),
+      guide && !S.mainSets(entry).some(s => s.done) && h('div', { className: 'advice first' },
+        h('strong', null, `初回の目安${guide.label ? ` ${guide.label}` : ''}`), h('span', null, guide.text)),
       h('div', { className: 'set head', 'aria-hidden': 'true' }, ['', '前回', ex.bw ? '追加kg' : 'kg', '回', '完了'].map(t => h('span', null, t))),
       entry.sets.map((set, i) => setRow(entry, set, i, ex, prev, plan)),
       finished && graded && S.mainSets(entry).length > 0 && S.pendingLeft(state) !== entry && h('div', { className: 'answer' },
@@ -526,7 +539,6 @@ function setRow(entry, set, i, ex, prev, plan) {
     },
     oninput: e => {
       S.typeInto(set, field, e.target.value);
-      picking = null;
       if (field === 'weight') $(`${key}-reps`).value = set.reps; // 自動で補った回数が取り消されることがある
       tick.setAttribute('aria-pressed', String(set.done));
       row.classList.toggle('done', set.done);
@@ -544,11 +556,10 @@ function setRow(entry, set, i, ex, prev, plan) {
     openId = ex.id;
     commit();
   }, `tick ${set === justDone ? 'just' : ''}`, { id: `${key}-tick`, 'aria-pressed': String(set.done), 'aria-label': `${label} 完了` });
-  const order = entry.sets.slice(0, i).filter(s => !!s.warm === !!set.warm).length;
-  const before = prev?.sets.filter(s => !!s.warm === !!set.warm)[order];
+  const before = S.lastTime(entry, i, prev);
   const row = h('div', { className: `set ${set.done ? 'done' : ''} ${isNext ? 'next' : ''}` },
-    h('span', { className: 'num' }, set.warm ? '準' : String(order + 1)),
-    h('span', { className: 'num prev' }, before ? S.formatSet(before, ex.bw).replace('kg', '').replace('×', '\u200b×') : '–'),
+    h('span', { className: 'num' }, set.warm ? '準' : String(entry.sets.slice(0, i + 1).filter(s => !s.warm).length)),
+    h('span', { className: 'num prev' }, before ? S.formatSet(before, ex.bw).replace('kg', '').replace('重りなし', '0').replace('×', '\u200b×') : '–'),
     input('weight', 'decimal', '重量'), input('reps', 'numeric', '回数'), tick);
   return row;
 }
@@ -857,10 +868,12 @@ document.addEventListener('visibilitychange', () => {
   keepAwake();
   if (document.hidden) return;
   registration?.update().catch(() => {});
+  tickClock();
   if (!reread() && shownDay !== S.dayText(new Date()) && !draft && !$('picker').open) render();
 });
 
 render();
+setInterval(tickClock, 15000);
 if (migrated) save(); // 旧形式から補った値を、読み直すたびに変えないよう確定する
 navigator.storage?.persist?.().catch(() => {});
 if ('serviceWorker' in navigator) {

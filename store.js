@@ -171,6 +171,7 @@ export function advise(entry, step) {
   const move = (kind, delta) => ({ kind, from, delta, weight: from === null || delta === null ? null : round2(from + delta) });
 
   if (sets.filter(s => s.reps < t.min).length * 2 > sets.length) {
+    if (sets.some(s => !s.weight)) return keep('floor'); // 重りなしより軽くはできない
     if (!step) return move('down', null);
     const steps = stepsDown(sets, entry.left ?? 0, t, step);
     return steps ? move('down', -round2(steps * step)) : keep('floor');
@@ -191,14 +192,52 @@ function stepsDown(sets, left, target, step) {
   return Math.max(0, Math.min(wanted, possible));
 }
 
+// 初回の重さの目安。本人と決めた値だけを置く。バーの重さはジムで違うため、仮に20kgとする
+const BAR = 20;
+const barOnly = { weight: BAR, label: `${BAR}kg（バーだけ）`, text: `バーが${BAR}kgでなければ、下の重量を直してください。` };
+const FIRST = {
+  bench: barOnly,
+  squat: barOnly,
+  rdl: barOnly,
+  'incline-db': { weight: 18, label: '18kg', text: 'いまできている重さです。' },
+  bulgarian: { weight: 0, label: '重りなし', text: '最初はダンベルを持たずに行います。' },
+};
+
+/** 初めて記録する種目の目安。数字の根拠がない種目は、文だけを返す(weightはnull)。 */
+export function firstGuide(state, entry) {
+  if (!isGraded(state, entry)) return null;
+  const ex = findExercise(state, entry.exerciseId);
+  const known = FIRST[BUILTIN.find(b => b.name === ex.name)?.id];
+  if (known) return known;
+  return {
+    weight: null, label: null, text: isDumbbell(ex)
+      ? '12回できて、あと3回はできそうな重さから始めます。'
+      : `${effortText(entry.target.week)}できる余力が残る重さを選んでください。`,
+  };
+}
+
+/** 始めてからの分。過去の記録の編集中と、終え忘れとみられる3時間以上はnull。 */
+export function elapsedMinutes(active, now = new Date()) {
+  if (active.editingId) return null;
+  const minutes = Math.floor((now - new Date(active.startedAt)) / 60000);
+  return minutes >= 0 && minutes < 180 ? minutes : null;
+}
+
 /**
  * 記録中の種目について、前回の記録(prev)、次の重さ(advice)、空欄を補う候補(plan)を返す。
+ * 初めての種目では、代わりに初回の目安(guide)を返す。
  * 重さを変える案に従う間(follow)は、planの重さを案に置き換える。回数は決めつけない。
  */
 export function basis(state, entry) {
   const prev = previous(state, entry.exerciseId);
+  if (!prev) {
+    const guide = state.active.editingId ? null : firstGuide(state, entry);
+    // 目安は1セット目だけに入れ、2セット目からは実際にやった重さを引き継ぐ
+    const plan = guide && guide.weight !== null ? { sets: [{ weight: guide.weight, reps: null, guess: true }] } : null;
+    return { prev, advice: null, plan, guide };
+  }
   const advice = isGraded(state, entry) ? advise(prev, stepOf(state, entry.exerciseId)) : null;
-  if (!prev || !advice || advice.kind === 'keep' || !entry.follow) return { prev, advice, plan: prev };
+  if (!advice || advice.kind === 'keep' || !entry.follow) return { prev, advice, plan: prev };
   const sets = prev.sets.map(s => (s.warm ? s : {
     weight: advice.delta === null ? null : Math.max(0, round2(s.weight + advice.delta)), reps: null, last: s,
   }));
@@ -300,7 +339,7 @@ export function resolveSet(set, suggested, bw) {
   if (weight === null) return { error: '重量を入力してください', field: 'weight' };
   if (!validWeight(weight)) return { error: '重量は0〜2000の数字で入力してください', field: 'weight' };
   if (reps === null) {
-    const changed = suggested && weight !== (suggested.last ?? suggested).weight;
+    const changed = suggested && !suggested.guess && weight !== (suggested.last ?? suggested).weight;
     return { error: changed ? '重さを変えたので、回数を入力してください' : '回数を入力してください', field: 'reps', weight };
   }
   if (!validReps(reps)) return { error: '回数は1以上の整数で入力してください', field: 'reps', weight };
@@ -319,11 +358,21 @@ export function typeInto(set, field, text) {
   if (set.done && resolveSet(set, null, false).error) set.done = false;
 }
 
-/** 回数を1タップで選ぶための5つの候補。目標の上限まで、目標がなければ前回の2回上まで。 */
-export function repChoices(target, before) {
-  const top = target?.max ?? (before?.reps ? before.reps + 2 : null);
+/** 前回の記録のうち、同じ番目のセット。準備セットと本番のセットは別々に数える。 */
+export function lastTime(entry, i, prev) {
+  const alike = s => !!s.warm === !!entry.sets[i].warm;
+  return prev?.sets.filter(alike)[entry.sets.slice(0, i).filter(alike).length] ?? null;
+}
+
+/**
+ * 回数を1タップで選ぶための5つの候補。目標の上限まで、目標がなければ基準の2回上まで。
+ * 基準(reps)は前回か直前のセットの回数で、必ず候補に含める。どちらもなければnull。
+ */
+export function repChoices(target, reps) {
+  const top = target?.max ?? (reps ? reps + 2 : null);
   if (!top) return null;
-  const last = Math.max(5, top);
+  let last = Math.max(5, top, reps ?? 0);
+  if (reps && reps < last - 4) last = Math.max(5, reps + 3); // 目標より少なかったら、1回下から並べる
   return [4, 3, 2, 1, 0].map(n => last - n);
 }
 
@@ -435,8 +484,8 @@ export const isExerciseUsed = (state, id) =>
   state.templates.some(t => t.items.some(i => i.exerciseId === id)) ||
   !!state.active?.entries.some(e => e.exerciseId === id);
 
-export const formatSet = ({ weight, reps }, bw) =>
-  bw ? `${weight ? `+${weight}kg` : '自重'}×${reps}` : `${weight}kg×${reps}`;
+export const weightText = (weight, bw) => (bw ? (weight ? `+${weight}kg` : '自重') : weight ? `${weight}kg` : '重りなし');
+export const formatSet = ({ weight, reps }, bw) => `${weightText(weight, bw)}×${reps}`;
 
 /** 同じ重量が続くセットは回数だけを並べる。例: 準備20kg×5　60kg×10・8　65kg×5 */
 export function formatSets(sets, bw) {

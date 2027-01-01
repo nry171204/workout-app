@@ -419,13 +419,23 @@ test('空欄で完了したあと重さを変えたら、補った回数と完�
   assert.deepEqual(entry.sets[0], { weight: '22.5', reps: '', done: false, auto: false });
 });
 
-test('回数の候補は目標の上限まで。目標がなければ前回の2回上まで', () => {
-  assert.deepEqual(S.repChoices({ max: 10 }, { reps: 12 }), [6, 7, 8, 9, 10]);
+test('回数の候補: 目標の上限まで。目標がなければ基準の2回上まで', () => {
+  assert.deepEqual(S.repChoices({ max: 10 }, null), [6, 7, 8, 9, 10]);
+  assert.deepEqual(S.repChoices({ max: 10 }, 9), [6, 7, 8, 9, 10]);
   assert.deepEqual(S.repChoices({ max: 15 }, null), [11, 12, 13, 14, 15]);
   assert.deepEqual(S.repChoices({ max: 5 }, null), [1, 2, 3, 4, 5]);
-  assert.deepEqual(S.repChoices({ max: null }, { reps: 6 }), [4, 5, 6, 7, 8]);
-  assert.deepEqual(S.repChoices(null, { reps: 1 }), [1, 2, 3, 4, 5]);
+  assert.deepEqual(S.repChoices({ max: null }, 6), [4, 5, 6, 7, 8]);
+  assert.deepEqual(S.repChoices(null, 1), [1, 2, 3, 4, 5]);
   assert.equal(S.repChoices(null, null), null);
+});
+
+test('回数の候補には、目標から外れていても基準の回数を必ず含める', () => {
+  assert.deepEqual(S.repChoices({ max: 10 }, 12), [8, 9, 10, 11, 12]);
+  assert.deepEqual(S.repChoices({ max: 15 }, 9), [8, 9, 10, 11, 12]);
+  for (const max of [5, 8, 10, 12, 15, null]) for (let n = 1; n <= 30; n++) {
+    const list = S.repChoices({ max }, n);
+    assert.ok(list.includes(n) && list[0] >= 1 && list.length === 5, `${max} ${n} ${list}`);
+  }
 });
 
 test('交互の種目は1セットずつ入れ替わる', () => {
@@ -647,6 +657,63 @@ test('更新前に始めた記録は、途中で候補の重さが変わらな�
   assert.equal(S.validate(old).active.entries[0].follow, false);
   old.active.entries[0].sets[0].done = false;
   assert.equal(S.validate(old).active.entries[0].follow, true);
+});
+
+/* ---------- 5. 初回の目安・経過時間 ---------- */
+
+function firstTime(s, exerciseId, week = 1) {
+  S.startWorkout(s, null);
+  S.addEntry(s, exerciseId, 2, { sets: 2, min: 8, max: 10, week });
+  const entry = s.active.entries[0];
+  return { entry, basis: () => S.basis(s, entry), resolve: i => S.resolveSet(entry.sets[i], S.suggestion(entry, i, S.basis(s, entry).plan), false) };
+}
+
+test('初回の目安: 決めてある値だけを数字で出し、ほかは文にする', () => {
+  const weight = id => firstTime(S.initialState(), id).basis().guide.weight;
+  assert.deepEqual(['bench', 'squat', 'rdl', 'incline-db', 'bulgarian'].map(weight), [20, 20, 20, 18, 0]);
+  const numberless = ['one-row', 'db-shoulder', 'side-raise', 'db-curl', 'db-french', 'goblet', 'db-hip', 'deadlift', 'bb-row', 'calf'];
+  for (const id of numberless) {
+    const { basis, resolve } = firstTime(S.initialState(), id);
+    assert.equal(basis().guide.weight, null, id);
+    assert.ok(basis().guide.text && !/kg/.test(basis().guide.text), id);
+    assert.equal(resolve(0).field, 'weight', id);
+  }
+});
+
+test('初回の目安は候補に入るが回数は補わず、直した重さを次のセットが引き継ぐ', () => {
+  const { entry, resolve } = firstTime(S.initialState(), 'bench');
+  assert.deepEqual([resolve(0).weight, resolve(0).field], [20, 'reps']);
+  entry.sets[0].weight = '15';
+  assert.equal(resolve(0).error, '回数を入力してください');
+  Object.assign(entry.sets[0], { reps: '9', done: true });
+  assert.deepEqual(resolve(1), { weight: 15, reps: 9 });
+});
+
+test('初回の目安は、記録がある種目・懸垂・過去の記録の編集では出さない', () => {
+  const s = withHistory();
+  assert.equal(firstTime(s, 'bench').basis().guide, undefined);
+  assert.equal(firstTime(S.initialState(), 'pullup').basis().guide, null);
+  const t = withHistory();
+  S.editWorkout(t, 'c');
+  assert.equal(S.basis(t, t.active.entries[0]).guide ?? null, null);
+  // 同じ名前で自分で追加した種目にも出す
+  const own = S.initialState();
+  own.custom = [{ id: 'mine', name: 'インクラインダンベルプレス', part: '胸', bw: false }];
+  assert.equal(firstTime(own, 'mine').basis().guide.weight, 18);
+});
+
+test('重りなし: 表記、上げる案、これ以上下げない', () => {
+  assert.equal(S.formatSet({ weight: 0, reps: 10 }, false), '重りなし×10');
+  const at = (reps, left, step) => S.advise({ sets: sets([0, reps], [0, reps]), target: { sets: 2, min: 8, max: 10, week: 1 }, left }, step);
+  assert.equal(at(10, 3, 2).weight, 2);
+  for (const step of [2, null]) assert.equal(at(3, 0, step).reason, 'floor');
+});
+
+test('経過時間: 編集中と、終え忘れとみられる3時間以上は出さない', () => {
+  const start = new Date(2027, 0, 4, 23, 30);
+  const after = (min, editingId = null) => S.elapsedMinutes({ startedAt: start.toISOString(), editingId }, new Date(+start + min * 60000));
+  assert.deepEqual([after(0), after(32.9), after(61), after(179)], [0, 32, 61, 179], '日付をまたいでも数える');
+  assert.deepEqual([after(180), after(1440), after(-5), after(10, 'w1')], [null, null, null, null]);
 });
 
 test('sw.jsのVERSIONが配信ファイルと一致する（違えば npm run stamp）', () => {
