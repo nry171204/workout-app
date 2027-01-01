@@ -90,6 +90,7 @@ const ICONS = {
   history: 'M4.5 6h15v14h-15zM4.5 10.5h15M9 3.5v4M15 3.5v4',
   settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5',
   check: 'M5 12.5l4.5 4.5L19 7.5',
+  plus: 'M12 5v14M5 12h14',
   chevron: 'M7 10l5 5 5-5',
   up: 'M12 19V5M6 11l6-6 6 6',
   down: 'M12 5v14M6 13l6 6 6-6',
@@ -103,6 +104,14 @@ function icon(name) {
   svg.append(path);
   return svg;
 }
+
+/** 数字を大きく、単位や日本語を小さく見せる。 */
+const fig = text => text.split(/([\d.×・+ 　]+)/).filter(Boolean).map(p => (/^[\d.×・+ 　]/.test(p) ? p : h('small', null, p)));
+/** 種目・セット数・目標回数の1行。tagはボタンの中ならspan。 */
+const planLine = (p, tag) => h(tag, null,
+  h('span', null, exName(p.exerciseId)),
+  h('span', { className: 'num' }, `${p.sets}セット`),
+  p.target && h('span', { className: 'num reps' }, ` ${S.goalText(p.target)}`));
 
 const header = (title, ...rest) => h('header', { className: 'top' }, h('h1', null, title), rest);
 
@@ -184,7 +193,7 @@ function programCard() {
       h('h2', null, start > S.dayText(new Date()) ? `${dayLabel(start)}から開始` : `${week}週目`),
       !today && !missed.length && next && h('p', null, `次は${next.template.name}（${when}）`),
       h('p', { className: 'sub' }, `余力の目安は${S.effortText(week)}`)),
-    button('開始日を変更', () => { tab = 'settings'; render(); scrollTo(0, 0); $('start-date').focus(); }, 'plain'));
+    button('開始日を変更', () => { tab = 'settings'; render(); scrollTo(0, 0); $('start-date').focus(); }, 'small'));
 }
 
 function recordView() {
@@ -194,6 +203,19 @@ function recordView() {
   // 4日メニューがあれば曜日に従い、なければ間の空いたものを勧める
   const pick = today ?? missed[0] ?? (hasProgram() ? null : S.longestAgo(state));
   const week = S.weekOf(state);
+  // 勧める1つは中身まで大きく出し、ほかは1行ずつにまとめる
+  const menuButton = t => {
+    const last = S.lastDone(state, t);
+    const mark = t === today ? '今日のメニュー' : missed.includes(t) ? '今週まだ' : t === pick && '久しぶり';
+    const when = last && `前回 ${shortDate(last)}（${agoText(last)}）`;
+    const plans = t.items.map(i => S.planFor(i, week)).filter(Boolean);
+    const status = h('span', { className: 'when' }, mark && h('span', { className: 'mark' }, mark), mark && when && '・', when || (!mark && 'まだ記録なし'));
+    return button(t === pick
+      ? [h('span', null, h('strong', null, t.name), status), h('span', { className: 'items' }, plans.map(p => planLine(p, 'span'))), h('span', { className: 'go' }, '始める')]
+      : [h('span', { className: 'grow' }, h('strong', null, t.name), status,
+        h('span', { className: 'sub line' }, plans.map(p => exName(p.exerciseId)).join('、'))), h('span', { className: 'go' }, '始める')],
+    () => start(t), `menu ${t === pick ? 'pick' : ''}`);
+  };
   return [
     header('今日のトレーニング', weekStrip()),
     updateNotice(),
@@ -206,19 +228,8 @@ function recordView() {
       h('h2', null, 'ダンベルは何kg刻みですか？'),
       h('p', { className: 'sub' }, '次の重さを、ジムにある重さで出すために使います。あとから設定で変えられます。'),
       dbStepSelect()),
-    // 勧めるメニューを先頭に出す
-    [...state.templates].sort((a, b) => (b === pick) - (a === pick)).map(t => {
-      const last = S.lastDone(state, t);
-      const mark = t === today ? '今日のメニュー' : missed.includes(t) ? '今週まだ' : t === pick && '久しぶり';
-      const when = last && `前回 ${shortDate(last)}（${agoText(last)}）`;
-      return button([
-        h('span', { className: 'grow' },
-          h('strong', null, t.name),
-          h('span', { className: 'when' }, [mark, when].filter(Boolean).join('・') || 'まだ記録なし'),
-          h('span', { className: 'sub' }, t.items.map(i => S.planFor(i, week)).filter(Boolean).map(p => exName(p.exerciseId)).join('、'))),
-        h('span', { className: 'go' }, '始める'),
-      ], () => start(t), `card menu ${t === pick ? 'pick' : ''}`);
-    }),
+    pick && menuButton(pick),
+    h('div', { className: 'card menus' }, state.templates.filter(t => t !== pick).map(menuButton)),
     button('メニューなしで始める', () => start(null), 'wide'),
   ];
 }
@@ -325,13 +336,12 @@ function adviceText(a) {
   if (a.kind !== 'keep') {
     const up = a.kind === 'up';
     const size = a.weight !== null ? S.weightText(a.weight) : a.delta !== null ? `${up ? '+' : '−'}${kg(Math.abs(a.delta))}` : `（${up ? '次に重い' : '軽い'}ダンベル）`;
-    const change = a.from !== null && a.weight !== null ? `（${S.weightText(a.from)}→${S.weightText(a.weight)}）` : '';
     return [`${up ? '上げる' : '下げる'}${a.delta === null ? '' : ' '}${size}`, up
-      ? `前回は全セット上限まででき、余力もありました${change}`
-      : `前回は回数の下限に届かないセットが多かったので、届きそうな重さの目安です${change}`];
+      ? '前回は全セット上限まで・余力あり'
+      : '前回は下限に届かず。届きそうな重さの目安'];
   }
   return [`据え置き${a.weight === null ? '' : ` ${S.weightText(a.weight)}`}`, {
-    reps: '同じ重さで、全セットが回数の上限に届くまで増やします',
+    reps: '同じ重さで、全セット上限まで回数を増やします',
     hard: '回数は上限に届きましたが、余力が目安より少なめでした',
     unknown: '回数は上限に届きましたが、余力が未入力でした',
     floor: '回数の下限に届きませんでしたが、これより軽くできないため、同じ重さで回数を増やします',
@@ -408,7 +418,7 @@ function renderDock() {
     dock.replaceChildren(
       title,
       h('div', { className: 'row' },
-        h('strong', { className: 'grow' }, `${S.weightText(r.weight, ex.bw)}で何回？`),
+        h('strong', { className: 'grow num fig' }, fig(`${S.weightText(r.weight, ex.bw)}で何回？`)),
         button('ほかの回数', () => focusField(entry, index, 'reps'), 'skip')),
       h('div', { className: 'left', role: 'group', 'aria-label': `${where}の回数` }, choices.map(n =>
         button([String(n), n === usual && h('small', null, mark)], once(() => { S.typeInto(set, 'reps', String(n)); completeSet(entry, index); }),
@@ -417,7 +427,7 @@ function renderDock() {
   }
   dock.replaceChildren(title, h('div', { className: 'row' },
     r.error ? h('strong', { className: 'grow' }, r.field === 'weight' ? '重量と回数を入力' : `${S.weightText(r.weight, ex.bw)}・回数を入力`)
-      : h('strong', { className: 'grow num' }, S.formatSet(r, ex.bw).replace('×', ' × ')),
+      : h('strong', { className: 'grow num fig' }, fig(S.formatSet(r, ex.bw).replace('×', ' × '))),
     button(r.error ? '入力' : [icon('check'), '完了'], once(() => completeSet(entry, index)), 'do', { id: 'dock-do', 'aria-label': `${r.error ? '入力' : '完了'}: ${where}` })));
 }
 
@@ -435,8 +445,8 @@ function adviceBlock(entry, advice) {
   const label = entry.follow
     ? (advice.from === null ? '前回の重さでやる' : `前回の${S.weightText(advice.from)}でやる`)
     : (advice.weight !== null ? `${S.weightText(advice.weight)}にする` : '重さを変える');
-  return h('div', { className: `advice ${advice.kind}` }, h('strong', null, title), h('span', null, reason),
-    canSwitch && button(label, () => { S.setFollow(entry, !entry.follow); commit(); }, `apply ${entry.follow ? 'quiet' : ''}`));
+  return h('div', { className: `advice ${advice.kind}` }, h('strong', null, advice.kind !== 'keep' && icon(advice.kind), title), h('span', null, reason),
+    canSwitch && button(label, () => { S.setFollow(entry, !entry.follow); commit(); }, 'apply'));
 }
 
 function entryCard(entry, open) {
@@ -455,13 +465,13 @@ function entryCard(entry, open) {
     h('h2', null, button([
       finished && icon('check'),
       h('span', { className: 'grow' }, h('span', { className: 'name' }, ex.name),
-        open ? prev && h('span', { className: 'sub' }, `前回 ${shortDate(prev.startedAt)}`) : h('span', { className: 'sub num' }, summary)),
+        open ? prev && h('span', { className: 'sub' }, `前回 ${shortDate(prev.startedAt)}`) : h('span', { className: 'sub' }, summary)),
       icon('chevron'),
     ], () => { openId = open ? null : ex.id; commit(); if (!open) showOpenCard(); }, 'fold', { id: `${ex.id}-fold`, 'aria-expanded': String(open) })),
     open && [
       t && h('p', { className: 'goal' },
         h('strong', null, `目標 ${S.goalText(t)}`), graded && h('span', null, `余力の目安 ${S.effortText(t.week)}`),
-        t.note && h('span', null, t.note), partner && h('span', null, `${exName(partner.exerciseId)}と1セットずつ交互`)),
+        t.note && h('span', { className: 'note' }, t.note), partner && h('span', { className: 'note' }, `${exName(partner.exerciseId)}と1セットずつ交互`)),
       advice && adviceBlock(entry, advice),
       guide && !S.mainSets(entry).some(s => s.done) && h('div', { className: 'advice first' },
         h('strong', null, `初回の目安${guide.label ? ` ${guide.label}` : ''}`), h('span', null, guide.text)),
@@ -487,11 +497,11 @@ function stepper(entry, ex, plan) {
       ? h('div', { className: 'stepper ask-step' }, h('span', null, 'ダンベルは何kg刻みですか？'), dbStepSelect())
       : h('div', { className: 'stepper', role: 'group', 'aria-label': `${ex.name}の重量の調整` },
         h('span', null, '残りのセットの重量'), shift(-1, '−', '下げる'), shift(1, '+', '上げる')),
-    h('div', { className: 'row between tools' },
+    h('div', { className: 'tools' },
       (state.active.editingId || !mains.some(s => s.done)) &&
-        button('準備セットを追加', () => { S.addWarm(entry); openId = ex.id; commit(); }, 'plain'),
-      button('セットを追加', () => { entry.sets.push(S.blankSet()); openId = ex.id; commit(); }, 'plain'),
-      button(['その他の変更', icon('chevron')], () => { moreId = more ? null : ex.id; render(); }, 'plain more', { id: `${ex.id}-more`, 'aria-expanded': String(more) })),
+        button([icon('plus'), '準備セット'], () => { S.addWarm(entry); openId = ex.id; commit(); }, '', { 'aria-label': '準備セットを追加' }),
+      button([icon('plus'), 'セット'], () => { entry.sets.push(S.blankSet()); openId = ex.id; commit(); }, '', { 'aria-label': 'セットを追加' }),
+      button(['その他', icon('chevron')], () => { moreId = more ? null : ex.id; render(); }, '', { id: `${ex.id}-more`, 'aria-label': 'その他の変更', 'aria-expanded': String(more) })),
     more && h('div', { className: 'extra' },
       h('label', { className: 'row between' }, '重量の刻み',
         h('select', {
@@ -587,8 +597,9 @@ function openPicker(excluded, onPick) {
   const bw = h('input', { type: 'checkbox' });
   dialog.replaceChildren(
     h('div', { className: 'row' }, h('h2', { className: 'grow' }, '種目を選ぶ'), button('閉じる', () => dialog.close(), 'plain')),
-    h('label', { className: 'field' }, '種目名で探す', h('input', { type: 'search', oninput: e => { query = e.target.value; update(); } })),
-    h('label', { className: 'field' }, '部位', h('select', { onchange: e => { part = e.target.value; update(); } }, h('option', { value: '' }, 'すべて'), options())),
+    h('div', { className: 'find' },
+      h('label', { className: 'field' }, '種目名で探す', h('input', { type: 'search', oninput: e => { query = e.target.value; update(); } })),
+      h('label', { className: 'field' }, '部位', h('select', { onchange: e => { part = e.target.value; update(); } }, h('option', { value: '' }, 'すべて'), options()))),
     results,
     h('h2', { className: 'section' }, '新しい種目を追加'),
     h('form', {
@@ -623,10 +634,8 @@ function templatesView() {
     state.templates.map(t => h('section', { className: 'card' },
       h('div', { className: 'row' },
         h('h2', { className: 'grow' }, t.name),
-        button('編集', () => { draft = structuredClone(t); render(); scrollTo(0, 0); }, '', { 'aria-label': `${t.name}を編集` })),
-      h('ul', { className: 'items' }, t.items.map(i => S.planFor(i, week)).filter(Boolean).map(p => h('li', null,
-        h('span', null, exName(p.exerciseId)),
-        h('span', { className: 'num' }, `${p.sets}セット${p.target ? ` ${S.goalText(p.target)}` : ''}`)))))),
+        button('編集', () => { draft = structuredClone(t); render(); scrollTo(0, 0); }, 'small', { 'aria-label': `${t.name}を編集` })),
+      h('ul', { className: 'items' }, t.items.map(i => S.planFor(i, week)).filter(Boolean).map(p => planLine(p, 'li'))))),
     button('メニューを作る', () => { draft = { id: null, name: '', items: [] }; render(); scrollTo(0, 0); }, 'main wide'),
   ];
 }
@@ -713,21 +722,22 @@ function historyView() {
     header('履歴'),
     state.workouts.length ? null : h('p', { className: 'sub' }, 'まだ記録がありません。トレーニングを終了すると、ここに残ります。'),
     state.workouts.slice(0, historyCount).map((w, i) => [monthText(w.startedAt) !== monthText(state.workouts[i - 1]?.startedAt) && h('h2', { className: 'section' }, monthText(w.startedAt)), h('section', { className: 'card past' },
-      h('h3', null, h('span', { className: 'num' }, shortDate(w.startedAt)), ` ${weekdayText(w.startedAt)}`, w.name && h('span', { className: 'sub' }, w.name)),
-      h('dl', { className: 'log' }, w.entries.flatMap(e => {
+      h('h3', null, h('span', { className: 'num' }, shortDate(w.startedAt)),
+        !w.name.startsWith(weekdayText(w.startedAt)) && weekdayText(w.startedAt), w.name), // 「月 上半身A」のように曜日で始まる名前には重ねない
+      h('dl', { className: 'items' }, w.entries.map(e => {
         const ex = S.findExercise(state, e.exerciseId);
-        return [h('dt', null, ex.name), h('dd', { className: 'num' }, S.formatSets(e.sets, ex.bw))];
+        return h('div', null, h('dt', null, ex.name), h('dd', { className: 'num fig' }, fig(S.formatSets(e.sets, ex.bw))));
       })),
       h('div', { className: 'row' },
         button('編集', () => {
           if (state.active) return toast('入力中のトレーニングを終えてから編集してください');
           S.editWorkout(state, w.id); resetSession(); tab = 'record'; commit(); scrollTo(0, 0);
-        }, 'plain', { 'aria-label': `${dateText(w.startedAt)}の記録を編集` }),
+        }, 'small', { 'aria-label': `${dateText(w.startedAt)}の記録を編集` }),
         button('削除', () => {
           if (state.active?.editingId === w.id) return toast('編集中の記録は削除できません');
           if (!confirm(`${dateText(w.startedAt)}の記録を削除しますか？`)) return;
           commitWithUndo('記録を削除しました', () => { state.workouts = state.workouts.filter(x => x.id !== w.id); });
-        }, 'plain danger', { 'aria-label': `${dateText(w.startedAt)}の記録を削除` })))]),
+        }, 'small danger', { 'aria-label': `${dateText(w.startedAt)}の記録を削除` })))]),
     state.workouts.length > historyCount && button(`さらに表示（残り${state.workouts.length - historyCount}件）`, () => { historyCount += HISTORY_PAGE; render(); }, 'wide'),
   ];
 }
@@ -775,7 +785,7 @@ function settingsView() {
       h('p', { className: 'sub' }, '記録はこの端末のブラウザにだけ保存されます。機種変更やブラウザのデータ削除で消えるため、定期的に書き出してください。'),
       h('p', { className: 'sub' }, `最後の書き出し: ${state.lastExportAt ? dateText(state.lastExportAt) : '記録なし'}`),
       button('書き出す', exportData, 'main wide'),
-      button('ファイルから読み込む', () => file.click(), 'wide'), file),
+      file, button('ファイルから読み込む', () => file.click(), 'wide')),
     h('section', { className: 'card' },
       h('h2', null, '4日メニューの開始日'),
       h('p', { className: 'sub' }, state.program.start

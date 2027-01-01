@@ -1,11 +1,11 @@
 // 電波がなくても開けるよう、全ファイルを端末に保存して先にそこから返す。
 // VERSIONは手で書き換えず `npm run stamp` で更新する。
-const VERSION = '9bcaf314e13a';
+const VERSION = 'f9e4b95e8b06';
 const PREFIX = 'workout-app-';
 const ASSETS = [
   './', 'styles.css', 'app.js', 'store.js', 'manifest.webmanifest',
   'fonts/barlow-semi-condensed-600.woff2',
-  'icons/icon.svg', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
+  'icons/icon.svg', 'icons/chevron.svg', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 
 self.addEventListener('install', event => {
