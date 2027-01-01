@@ -1,6 +1,6 @@
 // 電波がなくても開けるよう、全ファイルを端末に保存して先にそこから返す。
 // VERSIONは手で書き換えず `npm run stamp` で更新する。
-const VERSION = 'c29ef17d83d9';
+const VERSION = '9d3e003d808d';
 const PREFIX = 'workout-app-';
 const ASSETS = [
   './', 'styles.css', 'app.js', 'store.js', 'manifest.webmanifest',

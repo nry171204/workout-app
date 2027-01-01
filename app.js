@@ -1,9 +1,14 @@
 import * as S from './store.js';
 
 const $ = id => document.getElementById(id);
+let lastSaved = null; // 最後に読み書きした内容。ほかの画面で変更されたかを見分ける
 let state = load();
 let tab = 'record';
 let draft = null; // 編集中のメニュー
+let shownDay = ''; // 画面を描いた日。日付が変わったら描き直す
+let updated = false; // 新しい版の準備ができたか
+const HISTORY_PAGE = 30;
+let historyCount = HISTORY_PAGE;
 
 /* ---------- 保存 ---------- */
 
@@ -11,6 +16,7 @@ function load() {
   let raw = null;
   try {
     raw = localStorage.getItem(S.KEY);
+    lastSaved = raw;
     return raw ? S.validate(JSON.parse(raw)) : S.initialState();
   } catch (err) {
     console.error(err);
@@ -22,8 +28,11 @@ function load() {
 }
 
 function save() {
+  if ($('toast').querySelector('button')) hideToast(); // 新しい変更まで巻き戻さないよう、取り消しは直後だけ
   try {
-    localStorage.setItem(S.KEY, JSON.stringify(state));
+    const raw = JSON.stringify(state);
+    localStorage.setItem(S.KEY, raw);
+    lastSaved = raw;
     return true;
   } catch (err) {
     console.error(err);
@@ -37,7 +46,23 @@ function commit(message) {
   const ok = save();
   render();
   if (ok && message) toast(message);
-  else if (ok) $('toast').classList.remove('show'); // 解決済みの注意を残さない
+  else if (ok) hideToast(); // 解決済みの注意を残さない
+}
+
+/** 変更を加え、しばらくの間「元に戻す」を出す。 */
+function commitWithUndo(message, change) {
+  const before = { raw: JSON.stringify(state), tab };
+  const revert = () => {
+    state = JSON.parse(before.raw);
+    tab = before.tab;
+    draft = null;
+    resetSession();
+  };
+  change();
+  const ok = save();
+  if (!ok) revert(); // 保存できなかった変更を画面にだけ残さない
+  render();
+  if (ok) toast(message, ['元に戻す', () => { revert(); commit('元に戻しました'); }]);
 }
 
 /* ---------- 部品 ---------- */
@@ -78,11 +103,15 @@ function icon(name) {
 const header = (title, ...rest) => h('header', { className: 'top' }, h('h1', null, title), rest);
 
 let toastTimer;
-function toast(text) {
-  $('toast').textContent = text;
+function toast(text, action) {
+  $('toast').replaceChildren(h('span', { className: 'grow' }, text), ...(action ? [button(...action)] : []));
   $('toast').classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $('toast').classList.remove('show'), 4000);
+  toastTimer = setTimeout(hideToast, action ? 8000 : 4000);
+}
+function hideToast() {
+  $('toast').classList.remove('show');
+  $('toast').replaceChildren();
 }
 
 const dateText = iso => new Date(iso).toLocaleDateString('ja-JP', { year: 'numeric', month: 'numeric', day: 'numeric', weekday: 'short' });
@@ -96,9 +125,10 @@ const exName = id => S.findExercise(state, id).name;
 let openId;       // 開いている種目。undefinedなら最初の未完了、nullなら全部閉じている
 let moreId = null; // 「その他の変更」を開いている種目
 let justDone = null; // 直前に完了したセット（✓を一度だけ動かすため）
+let picking = null; // 回数を選び直しているセット
 let dockedAt = -Infinity;
 
-const resetSession = () => { openId = undefined; moreId = null; justDone = null; };
+const resetSession = () => { openId = undefined; moreId = null; justDone = null; picking = null; };
 
 function weekStrip() {
   const days = S.weekDays(state);
@@ -108,6 +138,11 @@ function weekStrip() {
     h('ol', { 'aria-hidden': 'true' }, days.map((d, i) => h('li', { className: `${d.done ? 'done' : ''} ${d.today ? 'today' : ''}` },
       h('span', null, '月火水木金土日'[i]), h('b', { className: 'num' }, String(d.date.getDate()))))));
 }
+
+const updateNotice = () => updated && h('section', { className: 'card notice' },
+  h('h2', null, '新しい版の準備ができました'),
+  h('p', { className: 'sub' }, '記録はそのまま残ります。'),
+  button('更新する', () => location.reload(), 'main'));
 
 const hasProgram = () => state.templates.some(t => t.day !== undefined);
 const dayLabel = text => { const [, m, d] = text.split('-').map(Number); return `${m}/${d}`; };
@@ -129,9 +164,12 @@ function programCard() {
       button('この日から数える', () => setStart(date.value), 'main'));
   }
   const week = S.weekOf(state);
+  const { today, missed, next } = S.guide(state);
+  const when = next && (next.days === 1 ? '明日' : `${next.days}日後`);
   return h('section', { className: 'program row' },
     h('div', { className: 'grow' },
       h('h2', null, start > S.dayText(new Date()) ? `${dayLabel(start)}から開始` : `${week}週目`),
+      !today && !missed.length && next && h('p', null, `次は${next.template.name}（${when}）`),
       h('p', { className: 'sub' }, `余力の目安は${S.effortText(week)}`)),
     button('開始日を変更', () => { tab = 'settings'; render(); scrollTo(0, 0); $('start-date').focus(); }, 'plain'));
 }
@@ -139,20 +177,22 @@ function programCard() {
 function recordView() {
   if (state.active) return sessionView();
   const start = t => { S.startWorkout(state, t); resetSession(); commit(); scrollTo(0, 0); };
-  const today = S.todaysTemplate(state);
-  const pick = today ?? S.longestAgo(state);
+  const { today, missed } = S.guide(state);
+  // 4日メニューがあれば曜日に従い、なければ間の空いたものを勧める
+  const pick = today ?? missed[0] ?? (hasProgram() ? null : S.longestAgo(state));
   const week = S.weekOf(state);
   return [
     header('今日のトレーニング', weekStrip()),
+    updateNotice(),
     S.backupDue(state) && h('section', { className: 'card notice' },
       h('h2', null, `記録を${S.BACKUP_DAYS}日以上書き出していません`),
       h('p', { className: 'sub' }, '端末の故障や機種変更に備えて、ファイルに保存してください。'),
       button('書き出す', exportData, 'main')),
     hasProgram() && programCard(),
-    // 今日の曜日のメニューがあれば先頭に出す
-    [...state.templates].sort((a, b) => (b === today) - (a === today)).map(t => {
-      const last = S.lastDone(state, t.name);
-      const mark = t === pick && (today ? '今日のメニュー' : '久しぶり');
+    // 勧めるメニューを先頭に出す
+    [...state.templates].sort((a, b) => (b === pick) - (a === pick)).map(t => {
+      const last = S.lastDone(state, t);
+      const mark = t === today ? '今日のメニュー' : missed.includes(t) ? '今週まだ' : t === pick && '久しぶり';
       const when = last && `前回 ${shortDate(last)}（${agoText(last)}）`;
       return button([
         h('span', { className: 'grow' },
@@ -160,7 +200,7 @@ function recordView() {
           h('span', { className: 'when' }, [mark, when].filter(Boolean).join('・') || 'まだ記録なし'),
           h('span', { className: 'sub' }, t.items.map(i => S.planFor(i, week)).filter(Boolean).map(p => exName(p.exerciseId)).join('、'))),
         h('span', { className: 'go' }, '始める'),
-      ], () => start(t), `card menu ${t === pick ? 'pick' : ''}`, { 'aria-label': `${t.name}を始める` });
+      ], () => start(t), `card menu ${t === pick ? 'pick' : ''}`);
     }),
     button('メニューなしで始める', () => start(null), 'wide'),
   ];
@@ -184,6 +224,9 @@ function sessionView() {
       h('div', { className: 'segments', 'aria-hidden': 'true' },
         a.entries.map(e => h('span', null, e.sets.map(s => h('i', { className: s.done ? 'on' : '' }))))),
       button(a.editingId ? '保存' : '終了', finish, 'end')),
+    !a.editingId && S.daysAgo(a.startedAt) > 0 && h('section', { className: 'card notice' },
+      h('h2', null, `${dateText(a.startedAt)}に始めた記録です`),
+      h('p', { className: 'sub' }, `終わっていれば「終了」を押してください。記録の日付は${shortDate(a.startedAt)}になります。`)),
     a.entries.map(e => entryCard(e, e === open)),
     button('種目を追加', () => openPicker(a.entries.map(e => e.exerciseId), id => {
       S.addEntry(state, id); openId = id; commit(); showOpenCard();
@@ -191,7 +234,7 @@ function sessionView() {
     button(a.editingId ? '編集をやめる' : '記録せずにやめる', () => {
       const touched = a.entries.some(e => e.sets.some(s => s.done || s.weight || s.reps));
       if (touched && !confirm(a.editingId ? '変更を捨てて、元の記録に戻しますか？' : '入力した内容を捨てますか？')) return;
-      state.active = null; resetSession(); commit();
+      commitWithUndo(a.editingId ? '編集をやめました' : '記録せずにやめました', () => { state.active = null; resetSession(); });
     }, 'plain danger wide'),
   ];
 }
@@ -201,11 +244,12 @@ function finish() {
   const { done, total } = S.countSets(a);
   if (!done) return toast('セットを1つ以上完了すると保存できます');
   if (done < total && !confirm(`完了していない${total - done}セットは保存されません。終了しますか？`)) return;
-  const edited = !!a.editingId;
-  S.finishWorkout(state);
-  resetSession();
-  tab = 'history';
-  commit(edited ? '記録を更新しました' : '記録を保存しました');
+  commitWithUndo(a.editingId ? '記録を更新しました' : '記録を保存しました', () => {
+    S.finishWorkout(state);
+    resetSession();
+    tab = 'history';
+    historyCount = HISTORY_PAGE;
+  });
   scrollTo(0, 0);
 }
 
@@ -214,17 +258,23 @@ function showOpenCard() {
   document.querySelector('.entry.open')?.scrollIntoView({ block: 'start', behavior: calm ? 'auto' : 'smooth' });
 }
 
+function focusField(entry, i, field) {
+  if (openEntry() !== entry) { openId = entry.exerciseId; render(); }
+  $(`${entry.exerciseId}-${i}-${field}`).focus();
+}
+
 /** 入力値か候補の値でセットを完了にする。足りなければ、その欄に移る。 */
 function completeSet(entry, i) {
   const ex = S.findExercise(state, entry.exerciseId);
   const set = entry.sets[i];
   const r = S.resolveSet(set, S.suggestion(entry, i, S.previous(state, ex.id)), ex.bw);
   if (r.error) {
-    if (openEntry() !== entry) { openId = ex.id; render(); }
-    $(`${ex.id}-${i}-${r.field}`).focus();
+    focusField(entry, i, r.field);
     return toast(r.error);
   }
-  Object.assign(set, { weight: String(r.weight), reps: String(r.reps), done: true });
+  Object.assign(set, { auto: S.parseNum(set.reps) === null, weight: String(r.weight), reps: String(r.reps), done: true });
+  picking = null;
+  if (document.activeElement?.matches('input')) document.activeElement.blur(); // キーボードを閉じ、下の完了ボタンを見せる
   openId = ex.id;
   justDone = set;
   if (entry.sets.every(s => s.done) && !state.active.editingId) {
@@ -271,49 +321,65 @@ function leftButtons(entry, onPick) {
     })));
 }
 
+// 画面下のボタンは同じ場所で役割が変わるので、二度押しで次の操作まで進めない
+const once = run => (...args) => {
+  const { timeStamp } = args.at(-1);
+  if (timeStamp - dockedAt < 500) return;
+  dockedAt = timeStamp;
+  run(...args);
+};
+
 /** 親指の届く画面下に、次にやるセットと完了ボタンを置く。 */
 function renderDock() {
   const dock = $('dock');
+  dock.classList.remove('asking');
   dock.hidden = !(tab === 'record' && state.active?.entries.length);
   document.body.classList.toggle('docked', !dock.hidden);
   if (dock.hidden) return dock.replaceChildren();
   const asked = S.pendingLeft(state);
-  dock.classList.toggle('asking', !!asked);
   if (asked) {
+    dock.classList.add('asking');
     dock.replaceChildren(
-      h('div', { className: 'row between' },
-        h('div', { className: 'grow' },
-          h('div', { className: 'where' }, exName(asked.exerciseId)),
-          h('strong', null, 'あと何回できた？')),
+      h('div', { className: 'where' }, exName(asked.exerciseId)),
+      h('div', { className: 'row' },
+        h('strong', { className: 'grow' }, 'あと何回できた？'),
         button('答えない', () => { asked.skipped = true; advance(asked); }, 'skip')),
-      leftButtons(asked, (n, e) => {
-        if (e.timeStamp - dockedAt < 500) return; // 完了ボタンの二度押しで答えてしまわない
-        dockedAt = e.timeStamp;
-        advance(asked, setLeft(asked, n));
-      }));
+      leftButtons(asked, once(n => advance(asked, setLeft(asked, n)))));
     return;
   }
   const next = S.nextSet(state.active, openEntry()?.exerciseId);
   if (!next) {
-    dock.replaceChildren(
-      h('div', { className: 'grow' }, h('strong', null, '全セット完了')),
-      button(state.active.editingId ? '保存' : '終了', finish, 'do', { id: 'dock-end', 'aria-label': state.active.editingId ? '記録を保存する' : 'トレーニングを終了する' }));
+    dock.replaceChildren(h('div', { className: 'row' },
+      h('strong', { className: 'grow' }, '全セット完了'),
+      button(state.active.editingId ? '保存' : '終了', finish, 'do', { id: 'dock-end', 'aria-label': state.active.editingId ? '記録を保存する' : 'トレーニングを終了する' })));
     return;
   }
   const { entry, index } = next;
   const ex = S.findExercise(state, entry.exerciseId);
-  const r = S.resolveSet(entry.sets[index], S.suggestion(entry, index, S.previous(state, ex.id)), ex.bw);
+  const set = entry.sets[index];
+  const before = S.suggestion(entry, index, S.previous(state, ex.id));
+  const r = S.resolveSet(set, before, ex.bw);
   const where = `${ex.name} ${index + 1}セット目`;
-  dock.replaceChildren(
+  const title = h('div', { className: 'where' }, where, entry.target && ['・', h('span', { className: 'keep' }, `目標${S.goalText(entry.target)}`)]);
+  const choices = S.repChoices(entry.target, before);
+  if (choices && ((r.field === 'reps' && S.parseNum(set.reps) === null) || (!r.error && picking === set))) {
+    // 重さは決まっていて、回数だけを選べばよいとき
+    dock.classList.add('asking');
+    dock.replaceChildren(
+      title,
+      h('div', { className: 'row' },
+        h('strong', { className: 'grow' }, `${ex.bw && !r.weight ? '自重' : kg(r.weight)}は何回？`),
+        button('ほかの回数', () => focusField(entry, index, 'reps'), 'skip')),
+      h('div', { className: 'left', role: 'group', 'aria-label': `${where}の回数` }, choices.map(n =>
+        button(String(n), once(() => { S.typeInto(set, 'reps', String(n)); completeSet(entry, index); }), 'num', { 'aria-label': `${n}回で完了` }))));
+    return;
+  }
+  dock.replaceChildren(title, h('div', { className: 'row' },
     h('div', { className: 'grow' },
-      h('div', { className: 'where' }, where, entry.target && ['・', h('span', { className: 'keep' }, `目標${S.goalText(entry.target)}`)]),
-      r.error ? h('strong', null, r.field === 'weight' ? '重量と回数を入力' : `${r.weight ? kg(r.weight) : '自重'}・回数を入力`)
-        : h('strong', { className: 'num' }, S.formatSet(r, ex.bw).replace('×', ' × '))),
-    button(r.error ? '入力' : [icon('check'), '完了'], e => {
-      if (e.timeStamp - dockedAt < 500) return; // 二度押しで次のセットまで完了にしない
-      dockedAt = e.timeStamp;
-      completeSet(entry, index);
-    }, 'do', { id: 'dock-do', 'aria-label': `${r.error ? '入力' : '完了'}: ${where}` }));
+      r.error ? h('strong', null, r.field === 'weight' ? '重量と回数を入力' : `${kg(r.weight)}・回数を入力`)
+        : h('div', { className: 'value' }, h('strong', { className: 'num' }, S.formatSet(r, ex.bw).replace('×', ' × ')),
+          choices && button('回数を変える', () => { picking = set; renderDock(); }, 'alter'))),
+    button(r.error ? '入力' : [icon('check'), '完了'], once(() => completeSet(entry, index)), 'do', { id: 'dock-do', 'aria-label': `${r.error ? '入力' : '完了'}: ${where}` })));
 }
 
 function entryCard(entry, open) {
@@ -340,7 +406,9 @@ function entryCard(entry, open) {
       t && h('p', { className: 'goal' },
         h('strong', null, `目標 ${S.goalText(t)}`), graded && h('span', null, `余力の目安 ${S.effortText(t.week)}`),
         t.note && h('span', null, t.note), partner && h('span', null, `${exName(partner.exerciseId)}と1セットずつ交互`)),
-      advice && h('div', { className: `advice ${advice.kind}` }, h('strong', null, adviceText(advice)[0]), h('span', null, adviceText(advice)[1])),
+      advice && h('div', { className: `advice ${advice.kind}` }, h('strong', null, adviceText(advice)[0]), h('span', null, adviceText(advice)[1]),
+        advice.kind === 'up' && entry.sets.every(s => !s.done && !s.weight) &&
+          button(advice.weight === null ? `全セット+${kg(advice.step)}にする` : `${kg(advice.weight)}にする`, () => { S.shiftWeights(entry, prev, advice.step); commit(); }, 'apply')),
       h('div', { className: 'set head', 'aria-hidden': 'true' }, ['', '前回', ex.bw ? '追加kg' : 'kg', '回', '完了'].map(t => h('span', null, t))),
       entry.sets.map((set, i) => setRow(entry, set, i, ex, prev)),
       finished && graded && S.pendingLeft(state) !== entry && h('div', { className: 'answer' },
@@ -356,12 +424,12 @@ function stepper(entry, ex, prev) {
   const more = moreId === ex.id;
   const shift = (sign, mark, word) => button(`${mark}${step}`, () => {
     S.shiftWeights(entry, prev, sign * step); commit();
-  }, 'num', { id: `${ex.id}-${word}`, disabled, 'aria-label': `${ex.name}の残りのセットを${step}kg${word}` });
+  }, 'num', { id: `${ex.id}-${word}`, disabled, 'aria-label': `${mark}${step} ${ex.name}の残りのセットの重量を${word}` });
   return [
     h('div', { className: 'stepper', role: 'group', 'aria-label': `${ex.name}の重量の調整` },
       h('span', null, '残りのセットの重量'), shift(-1, '−', '下げる'), shift(1, '+', '上げる')),
     h('div', { className: 'row between' },
-      button('セットを追加', () => { entry.sets.push({ weight: '', reps: '', done: false }); openId = ex.id; commit(); }, 'plain'),
+      button('セットを追加', () => { entry.sets.push({ weight: '', reps: '', done: false, auto: false }); openId = ex.id; commit(); }, 'plain'),
       button(['その他の変更', icon('chevron')], () => { moreId = more ? null : ex.id; render(); }, 'plain more', { id: `${ex.id}-more`, 'aria-expanded': String(more) })),
     more && h('div', { className: 'extra' },
       h('label', { className: 'row between' }, '重量の刻み',
@@ -371,15 +439,14 @@ function stepper(entry, ex, prev) {
         }, S.STEPS.map(n => h('option', { value: String(n), selected: n === step }, `${n}kg`)))),
       h('div', { className: 'row' },
         button('セットを削除', () => {
-          const last = entry.sets.at(-1);
-          if ((last.done || last.weight || last.reps) && !confirm('入力済みのセットを削除しますか？')) return;
-          entry.sets.pop(); openId = ex.id; commit();
+          commitWithUndo(`${entry.sets.length}セット目を削除しました`, () => { entry.sets.pop(); openId = ex.id; });
         }, 'danger', { disabled: entry.sets.length < 2 }),
         button('種目を外す', () => {
-          if (entry.sets.some(s => s.done || s.weight || s.reps) && !confirm(`${ex.name}の入力を捨てて外しますか？`)) return;
-          state.active.entries = state.active.entries.filter(e => e !== entry);
-          openId = undefined; moreId = null; commit();
-        }, 'danger', { 'aria-label': `${ex.name}を外す` }))),
+          commitWithUndo(`${ex.name}を外しました`, () => {
+            state.active.entries = state.active.entries.filter(e => e !== entry);
+            openId = undefined; moreId = null;
+          });
+        }, 'danger', { 'aria-label': `種目を外す: ${ex.name}` }))),
   ];
 }
 
@@ -394,14 +461,20 @@ function setRow(entry, set, i, ex, prev) {
     type: 'text', inputMode, autocomplete: 'off', maxLength: 7, id: `${key}-${field}`, className: 'num',
     value: set[field], 'aria-label': `${label} ${text}`,
     placeholder: hint(set, suggested, field),
+    enterKeyHint: field === 'weight' ? 'next' : 'done',
+    onfocus: e => e.target.select(), // 打ち直しやすいよう全体を選ぶ
+    onkeydown: e => {
+      if (e.key !== 'Enter' || e.isComposing) return;
+      if (field === 'weight') $(`${key}-reps`).focus();
+      else if (set.done) e.target.blur();
+      else completeSet(entry, i);
+    },
     oninput: e => {
-      set[field] = e.target.value;
-      // 完了後に消したり不正な値にした場合は、完了を取り消す
-      if (set.done && S.resolveSet(set, null, false).error) {
-        set.done = false;
-        tick.setAttribute('aria-pressed', 'false');
-        row.classList.remove('done');
-      }
+      S.typeInto(set, field, e.target.value);
+      picking = null;
+      if (field === 'weight') $(`${key}-reps`).value = set.reps; // 自動で補った回数が取り消されることがある
+      tick.setAttribute('aria-pressed', String(set.done));
+      row.classList.toggle('done', set.done);
       save();
       // 重さを変えると、この行と後の行の候補が変わる
       entry.sets.forEach((x, n) => ['weight', 'reps'].forEach(k => {
@@ -540,7 +613,7 @@ function templateEditor() {
             h('h3', null, '5週目から'),
             item.late ? [setsRow(item.late, name, item.exerciseId), goalRow(item.late, `${name} 5週目から`)] : h('p', { className: 'sub' }, '行わない'),
           ],
-        button('種目を外す', () => { draft.items.splice(i, 1); render(); }, 'plain danger', { 'aria-label': `${name}を外す` }));
+        button('種目を外す', () => { draft.items.splice(i, 1); render(); }, 'plain danger', { 'aria-label': `種目を外す: ${name}` }));
     }),
     button('種目を追加', () => openPicker(draft.items.map(i => i.exerciseId), exerciseId => {
       draft.items.push({ exerciseId, sets: 3 }); render();
@@ -558,8 +631,10 @@ function templateEditor() {
     button('保存せずに戻る', () => { draft = null; render(); }, 'wide'),
     draft.id && button('このメニューを削除', () => {
       if (!confirm(`「${draft.name}」を削除しますか？ トレーニングの記録は残ります。`)) return;
-      state.templates = state.templates.filter(t => t.id !== draft.id);
-      draft = null; commit('メニューを削除しました');
+      commitWithUndo('メニューを削除しました', () => {
+        state.templates = state.templates.filter(t => t.id !== draft.id);
+        draft = null;
+      });
     }, 'plain danger wide'),
   ];
 }
@@ -570,7 +645,7 @@ function historyView() {
   return [
     header('履歴'),
     state.workouts.length ? null : h('p', { className: 'sub' }, 'まだ記録がありません。トレーニングを終了すると、ここに残ります。'),
-    state.workouts.map((w, i) => [monthText(w.startedAt) !== monthText(state.workouts[i - 1]?.startedAt) && h('h2', { className: 'section' }, monthText(w.startedAt)), h('section', { className: 'card past' },
+    state.workouts.slice(0, historyCount).map((w, i) => [monthText(w.startedAt) !== monthText(state.workouts[i - 1]?.startedAt) && h('h2', { className: 'section' }, monthText(w.startedAt)), h('section', { className: 'card past' },
       h('h3', null, h('span', { className: 'num' }, shortDate(w.startedAt)), ` ${weekdayText(w.startedAt)}`, w.name && h('span', { className: 'sub' }, w.name)),
       h('dl', { className: 'log' }, w.entries.flatMap(e => {
         const ex = S.findExercise(state, e.exerciseId);
@@ -583,10 +658,10 @@ function historyView() {
         }, 'plain', { 'aria-label': `${dateText(w.startedAt)}の記録を編集` }),
         button('削除', () => {
           if (state.active?.editingId === w.id) return toast('編集中の記録は削除できません');
-          if (!confirm(`${dateText(w.startedAt)}の記録を削除しますか？ 元に戻せません。`)) return;
-          state.workouts = state.workouts.filter(x => x.id !== w.id);
-          commit('記録を削除しました');
+          if (!confirm(`${dateText(w.startedAt)}の記録を削除しますか？`)) return;
+          commitWithUndo('記録を削除しました', () => { state.workouts = state.workouts.filter(x => x.id !== w.id); });
         }, 'plain danger', { 'aria-label': `${dateText(w.startedAt)}の記録を削除` })))]),
+    state.workouts.length > historyCount && button(`さらに表示（残り${state.workouts.length - historyCount}件）`, () => { historyCount += HISTORY_PAGE; render(); }, 'wide'),
   ];
 }
 
@@ -615,19 +690,19 @@ async function importData(e) {
     return toast(err instanceof SyntaxError ? 'このファイルは読み込めません' : err.message);
   }
   if (!confirm(`今の記録${state.workouts.length}件を、ファイルの${next.workouts.length}件に置き換えますか？`)) return;
-  const old = state;
-  state = { ...next, lastExportAt: new Date().toISOString() }; // 読み込んだ内容はファイルに残っている
-  draft = null;
-  resetSession();
-  if (!save()) { state = old; return; }
-  render();
-  toast('バックアップを読み込みました');
+  commitWithUndo('バックアップを読み込みました', () => {
+    state = { ...next, lastExportAt: new Date().toISOString() }; // 読み込んだ内容はファイルに残っている
+    draft = null;
+    resetSession();
+  });
 }
 
 function settingsView() {
+  const missing = S.missingDays(state);
   const file = h('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: importData });
   return [
     header('設定'),
+    updateNotice(),
     h('section', { className: 'card' },
       h('h2', null, 'バックアップ'),
       h('p', { className: 'sub' }, '記録はこの端末のブラウザにだけ保存されます。機種変更やブラウザのデータ削除で消えるため、定期的に書き出してください。'),
@@ -640,7 +715,15 @@ function settingsView() {
         ? `今日は${S.weekOf(state)}週目として表示しています。1〜4週目と5週目からで、種目・セット数・回数が変わります。`
         : '未設定のため、1週目として表示しています。'),
       h('label', { className: 'field' }, '開始日',
-        h('input', { type: 'date', id: 'start-date', value: state.program.start ?? '', onchange: e => setStart(e.target.value) }))),
+        h('input', { type: 'date', id: 'start-date', value: state.program.start ?? '', onchange: e => setStart(e.target.value) })),
+      missing.length > 0 && button(`消した日を入れ直す（${missing.map(t => t.name).join('、')}）`, () => {
+        commitWithUndo('メニューを入れ直しました', () => { state.templates.unshift(...missing); });
+      }, 'wide')),
+    'wakeLock' in navigator && h('section', { className: 'card' },
+      h('h2', null, '記録中の画面'),
+      h('label', { className: 'check' },
+        h('input', { type: 'checkbox', id: 'keep-awake', checked: state.keepAwake, onchange: e => { state.keepAwake = e.target.checked; commit(); } }),
+        '記録中は画面を消さない（電池の減りは早くなります）')),
     h('section', { className: 'card' },
       h('h2', null, '追加した種目'),
       state.custom.length
@@ -673,22 +756,59 @@ function render() {
   $('view').className = tab === 'record' && state.active ? 'session' : '';
   $('view').replaceChildren(...VIEWS[tab][1]().flat(Infinity).filter(Boolean));
   $('tabs').replaceChildren(...Object.entries(VIEWS).map(([key, [label]]) =>
-    button([icon(key), label], () => { tab = key; render(); scrollTo(0, 0); }, '', { id: `tab-${key}`, ...(tab === key && { 'aria-current': 'page' }) })));
+    button([icon(key), label], () => { tab = key; historyCount = HISTORY_PAGE; render(); scrollTo(0, 0); }, '', { id: `tab-${key}`, ...(tab === key && { 'aria-current': 'page' }) })));
   renderDock();
   justDone = null;
+  shownDay = S.dayText(new Date());
+  keepAwake();
   if (focused) $(focused)?.focus({ preventScroll: true });
 }
 
-// 別のタブで変更されたら、古い内容で上書きしないよう読み直す
-addEventListener('storage', e => {
-  if (e.key !== S.KEY && e.key !== null) return;
+/** 記録中だけ画面が消えないようにする。対応していない端末では何もしない。 */
+let wakeLock = null;
+let asking = false;
+async function keepAwake() {
+  const wanted = () => state.keepAwake && state.active && tab === 'record' && !document.hidden;
+  if (!('wakeLock' in navigator) || asking) return;
+  if (!wanted()) { wakeLock?.release(); wakeLock = null; return; }
+  if (wakeLock && !wakeLock.released) return;
+  asking = true;
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch { /* 省電力中などは断られる */ }
+  asking = false;
+  if (!wanted()) { wakeLock?.release(); wakeLock = null; }
+}
+
+/** 別の画面で変更されていたら、古い内容で上書きしないよう読み直す。 */
+function reread() {
+  const raw = localStorage.getItem(S.KEY);
+  if (raw === lastSaved) return false;
   $('picker').close();
   draft = null;
   resetSession();
   state = load();
   render();
+  return true;
+}
+addEventListener('storage', e => { if (e.key === S.KEY || e.key === null) reread(); });
+
+// スマホでは開いたまま何日も残るので、戻ってきたときに日付と新しい版を確かめる
+let registration = null;
+document.addEventListener('visibilitychange', () => {
+  keepAwake();
+  if (document.hidden) return;
+  registration?.update().catch(() => {});
+  if (!reread() && shownDay !== S.dayText(new Date()) && !draft && !$('picker').open) render();
 });
 
 render();
 navigator.storage?.persist?.().catch(() => {});
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
+if ('serviceWorker' in navigator) {
+  const sw = navigator.serviceWorker;
+  let installed = !!sw.controller;
+  sw.addEventListener('controllerchange', () => {
+    if (!installed) { installed = true; return; } // 初回の保存は更新ではない
+    updated = true;
+    if (!state.active && !draft && !$('picker').open) render();
+  });
+  sw.register('sw.js').then(r => { registration = r; }).catch(console.error);
+}

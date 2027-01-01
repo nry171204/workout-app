@@ -317,13 +317,81 @@ test('配るメニューは、マシンとケーブルを使わない', () => {
   assert.deepEqual(used.filter(id => machines.includes(id)), []);
 });
 
-test('今日の曜日のメニュー。終えた日と休みの日はなし', () => {
+const doneOn = (...days) => days.map(([name, m, d], i) => ({
+  ...workout(`w${i}`, new Date(2027, m - 1, d, 9).toISOString(), 'bench', [60, 10]), name,
+})).reverse();
+const guideOn = (s, m, d) => {
+  const { today, missed, next } = S.guide(s, new Date(2027, m - 1, d, 12));
+  return [today?.name ?? null, missed.map(t => t.name), next.template.name, next.days];
+};
+
+test('案内: 今日のメニュー、今週まだの分、次の予定', () => {
   const s = S.initialState();
-  const monday = new Date(2027, 0, 4, 12);
-  assert.equal(S.todaysTemplate(s, monday).name, '月 上半身A');
-  assert.equal(S.todaysTemplate(s, new Date(2027, 0, 6, 12)), null);
-  s.workouts = [{ ...workout('a', new Date(2027, 0, 4, 9).toISOString(), 'bench', [60, 10]), name: '月 上半身A' }];
-  assert.equal(S.todaysTemplate(s, monday), null);
+  s.program.start = '2027-01-04'; // 月曜
+  const [mon, tue, thu, fri] = DAYS;
+  assert.deepEqual(guideOn(s, 1, 4), [mon, [], tue, 1]);
+  assert.deepEqual(guideOn(s, 1, 5), [tue, [mon], thu, 2], '月曜を休んだ');
+  s.workouts = doneOn([mon, 1, 5], [tue, 1, 6]); // 1日ずらして行った
+  assert.deepEqual(guideOn(s, 1, 6), [null, [], thu, 1]);
+  s.workouts = doneOn([mon, 1, 4], [tue, 1, 5], [thu, 1, 7], [fri, 1, 8]);
+  assert.deepEqual(guideOn(s, 1, 8), [null, [], mon, 3], '今日の分は終えた');
+  assert.deepEqual(guideOn(s, 1, 10), [null, [], mon, 1]);
+  assert.deepEqual(guideOn(s, 1, 11), [mon, [], tue, 1], '翌週はまた出る');
+});
+
+test('案内: 開始日より前は数えない。未設定ならやり残しを出さない', () => {
+  const s = S.initialState();
+  assert.deepEqual(guideOn(s, 1, 7), [DAYS[2], [], DAYS[3], 1]);
+  s.program.start = '2027-01-07'; // 木曜から
+  assert.deepEqual(guideOn(s, 1, 5), [null, [], DAYS[2], 2]);
+  assert.deepEqual(guideOn(s, 1, 8), [DAYS[3], [DAYS[2]], DAYS[0], 3]);
+  s.templates = [];
+  assert.deepEqual(S.guide(s), { today: null, missed: [], next: null });
+});
+
+test('メニュー名を変えても、前回の日付が続く', () => {
+  const s = S.initialState();
+  S.startWorkout(s, s.templates[0], new Date(2027, 0, 4, 9));
+  Object.assign(s.active.entries[0].sets[0], { weight: '20', reps: '10', done: true });
+  S.finishWorkout(s);
+  s.templates[0].name = '胸と背中';
+  const back = S.validate(JSON.parse(JSON.stringify(s)));
+  assert.equal(S.lastDone(back, back.templates[0]), s.workouts[0].startedAt);
+});
+
+test('消した日だけを入れ直せる', () => {
+  const s = S.initialState();
+  assert.deepEqual(S.missingDays(s), []);
+  s.templates.splice(1, 2);
+  assert.deepEqual(S.missingDays(s).map(t => t.name), ['火 下半身A', '木 上半身B']);
+});
+
+test('空欄で完了したあと重さを変えたら、補った回数と完了を取り消す', () => {
+  const auto = () => ({ weight: '20', reps: '10', done: true, auto: true });
+  const a = auto();
+  S.typeInto(a, 'weight', '22.5');
+  assert.deepEqual(a, { weight: '22.5', reps: '', done: false, auto: false });
+  const same = auto();
+  S.typeInto(same, 'weight', '20.0');
+  assert.equal(same.done, true);
+  // 自分で入れた回数は、重さを直しても残す
+  const typed = auto();
+  S.typeInto(typed, 'reps', '9');
+  S.typeInto(typed, 'weight', '22.5');
+  assert.deepEqual(typed, { weight: '22.5', reps: '9', done: true, auto: false });
+  // 完了を外してから±で変えた場合
+  const entry = { sets: [{ ...auto(), done: false }] };
+  S.shiftWeights(entry, null, 2.5);
+  assert.deepEqual(entry.sets[0], { weight: '22.5', reps: '', done: false, auto: false });
+});
+
+test('回数の候補は目標の上限まで。目標がなければ前回の2回上まで', () => {
+  assert.deepEqual(S.repChoices({ max: 10 }, { reps: 12 }), [6, 7, 8, 9, 10]);
+  assert.deepEqual(S.repChoices({ max: 15 }, null), [11, 12, 13, 14, 15]);
+  assert.deepEqual(S.repChoices({ max: 5 }, null), [1, 2, 3, 4, 5]);
+  assert.deepEqual(S.repChoices({ max: null }, { reps: 6 }), [4, 5, 6, 7, 8]);
+  assert.deepEqual(S.repChoices(null, { reps: 1 }), [1, 2, 3, 4, 5]);
+  assert.equal(S.repChoices(null, null), null);
 });
 
 test('交互の種目は1セットずつ入れ替わる', () => {

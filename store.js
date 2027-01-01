@@ -166,6 +166,7 @@ export function initialState() {
     active: null,
     steps: {}, // 種目ごとの重量の刻み。未設定ならDEFAULT_STEP
     lastExportAt: null,
+    keepAwake: false, // 記録中に画面を消さない
     // start: 4日メニューの開始日（YYYY-MM-DD）。program自体がなければ、メニューを未追加の旧データ
     // samplesRemoved: 初版の例を外し終えたか
     program: { start: null, samplesRemoved: true },
@@ -236,6 +237,26 @@ export function resolveSet(set, suggested, bw) {
   return { weight, reps };
 }
 
+/**
+ * 入力欄の変更を反映する。空欄のまま完了して自動で補った回数(auto)は、
+ * 重さを変えたら取り消す。完了後に値が足りなくなったときも、完了を取り消す。
+ */
+export function typeInto(set, field, text) {
+  const before = parseNum(set.weight);
+  set[field] = text;
+  if (field === 'reps') set.auto = false;
+  else if (set.auto && parseNum(text) !== before) Object.assign(set, { reps: '', auto: false, done: false });
+  if (set.done && resolveSet(set, null, false).error) set.done = false;
+}
+
+/** 回数を1タップで選ぶための5つの候補。目標の上限まで、目標がなければ前回の2回上まで。 */
+export function repChoices(target, before) {
+  const top = target?.max ?? (before ? before.reps + 2 : null);
+  if (!top) return null;
+  const last = Math.max(5, top);
+  return [4, 3, 2, 1, 0].map(n => last - n);
+}
+
 export const stepOf = (state, exerciseId) => state.steps[exerciseId] ?? DEFAULT_STEP;
 
 /** 完了していないセットの重量をまとめて増減する。空欄なら候補の値を起点にする。 */
@@ -248,7 +269,9 @@ export function shiftWeights(entry, prev, delta) {
   entry.sets.forEach((set, i) => {
     if (set.done) return;
     const next = Math.round(Math.min(2000, Math.max(0, bases[i] + delta)) * 100) / 100;
-    if (next !== bases[i]) set.weight = String(next);
+    if (next === bases[i]) return;
+    set.weight = String(next);
+    if (set.auto) Object.assign(set, { reps: '', auto: false });
   });
 }
 
@@ -260,7 +283,7 @@ export function backupDue(state, now = new Date()) {
   return now - new Date(last ?? state.workouts.at(-1).startedAt) >= BACKUP_DAYS * 86400000;
 }
 
-const blankSets = n => Array.from({ length: n }, () => ({ weight: '', reps: '', done: false }));
+const blankSets = n => Array.from({ length: n }, () => ({ weight: '', reps: '', done: false, auto: false }));
 
 export function addEntry(state, exerciseId, sets, target = null) {
   if (state.active.entries.some(e => e.exerciseId === exerciseId)) return false;
@@ -271,7 +294,7 @@ export function addEntry(state, exerciseId, sets, target = null) {
 
 export function startWorkout(state, template, now = new Date()) {
   state.active = {
-    editingId: null, name: template?.name ?? '', startedAt: now.toISOString(), entries: [],
+    editingId: null, templateId: template?.id ?? null, name: template?.name ?? '', startedAt: now.toISOString(), entries: [],
   };
   const week = weekOf(state, now);
   for (const item of template?.items ?? []) {
@@ -283,10 +306,10 @@ export function startWorkout(state, template, now = new Date()) {
 export function editWorkout(state, id) {
   const w = state.workouts.find(x => x.id === id);
   state.active = {
-    editingId: w.id, name: w.name, startedAt: w.startedAt,
+    editingId: w.id, templateId: w.templateId ?? null, name: w.name, startedAt: w.startedAt,
     entries: w.entries.map(e => ({
       exerciseId: e.exerciseId,
-      sets: e.sets.map(s => ({ weight: String(s.weight), reps: String(s.reps), done: true })),
+      sets: e.sets.map(s => ({ weight: String(s.weight), reps: String(s.reps), done: true, auto: false })),
       target: e.target ?? null, left: e.left ?? null, skipped: false,
     })),
   };
@@ -310,7 +333,7 @@ export function finishWorkout(state) {
     }))
     .filter(e => e.sets.length);
   if (!entries.length) return false;
-  const workout = { id: a.editingId ?? uid(), name: a.name, startedAt: a.startedAt, entries };
+  const workout = { id: a.editingId ?? uid(), ...(a.templateId && { templateId: a.templateId }), name: a.name, startedAt: a.startedAt, entries };
   state.workouts = [...state.workouts.filter(w => w.id !== workout.id), workout]
     .sort((x, y) => (x.startedAt < y.startedAt ? 1 : -1));
   state.active = null;
@@ -366,20 +389,43 @@ export function weekDays(state, now = new Date()) {
   });
 }
 
-export const lastDone = (state, name) => state.workouts.find(w => w.name === name)?.startedAt ?? null;
+/** そのメニューを最後に行った日時。メニュー名を変えても続くようIDでも探す。 */
+export const lastDone = (state, t) =>
+  state.workouts.find(w => w.templateId === t.id || w.name === t.name)?.startedAt ?? null;
 
 /** 行ったことのあるメニューが2つ以上あるとき、最も間が空いたもの。 */
 export function longestAgo(state) {
-  const tried = state.templates.filter(t => lastDone(state, t.name));
+  const tried = state.templates.filter(t => lastDone(state, t));
   if (tried.length < 2) return null;
-  return tried.reduce((a, b) => (lastDone(state, b.name) < lastDone(state, a.name) ? b : a));
+  return tried.reduce((a, b) => (lastDone(state, b) < lastDone(state, a) ? b : a));
 }
 
-/** 今日の曜日のメニュー。今日もう行っていればnull。 */
-export const todaysTemplate = (state, now = new Date()) => state.templates.find(t => {
-  const last = lastDone(state, t.name);
-  return t.day === now.getDay() && !(last && daysAgo(last, now) === 0);
-}) ?? null;
+/**
+ * 4日メニューから、今日やるもの(today)、今週まだのもの(missed)、次に来るもの(next)を選ぶ。
+ * 開始日より前の日は数えない。開始日が未設定なら、やり残しは判断しない。
+ */
+export function guide(state, now = new Date()) {
+  const plan = state.templates.filter(t => t.day !== undefined);
+  const started = d => !state.program.start || dayText(d) >= state.program.start;
+  const after = n => new Date(now.getFullYear(), now.getMonth(), now.getDate() + n);
+  const sinceMonday = (now.getDay() + 6) % 7;
+  const doneSince = (t, n) => { const last = lastDone(state, t); return !!last && daysAgo(last, now) <= n; };
+  const on = (n, t) => t.day === after(n).getDay() && started(after(n));
+
+  const today = plan.find(t => on(0, t) && !doneSince(t, 0)) ?? null;
+  const missed = !state.program.start ? [] : plan.filter(t => !doneSince(t, sinceMonday) &&
+    Array.from({ length: sinceMonday }, (_, i) => -1 - i).some(n => on(n, t)));
+  let next = null;
+  for (let days = 1; days <= 400 && !next && plan.length; days++) {
+    const template = plan.find(t => on(days, t));
+    if (template) next = { template, days };
+  }
+  return { today, missed, next };
+}
+
+/** 4日メニューのうち、消してしまった日。 */
+export const missingDays = state =>
+  programTemplates(state.custom).filter(p => !state.templates.some(t => t.day === p.day));
 
 /** メニュー編集欄の目標回数を数値にする。両方空欄なら目標なし。不正ならundefined。 */
 export function parseGoal(min, max) {
@@ -412,6 +458,7 @@ export function validate(data) {
     ...(str(g.how) && { how: g.how }), ...(str(g.note) && { note: g.note }), ...(known.has(g.pair) && { pair: g.pair }),
   });
   // 記録に付く目標と余力は判定の補助なので、不正なら捨てて重量・回数を優先する
+  const copyTemplateId = o => (str(o.templateId) ? { templateId: o.templateId } : {});
   const copyTarget = t => (validGoal(t) && validSets(t.sets) && Number.isInteger(t.week) && t.week >= 1
     ? { ...copyGoal(t), week: t.week } : null);
   const copyLeft = n => (Number.isInteger(n) && n >= 0 && n <= MAX_LEFT ? n : null);
@@ -443,7 +490,7 @@ export function validate(data) {
   const workouts = data.workouts.map(w => {
     need(w && str(w.id) && str(w.name) && date(w.startedAt), '記録');
     return {
-      id: w.id, name: w.name, startedAt: w.startedAt, entries: entriesOf(w, s => {
+      id: w.id, ...copyTemplateId(w), name: w.name, startedAt: w.startedAt, entries: entriesOf(w, s => {
         need(s && validWeight(s.weight) && validReps(s.reps), '重量・回数');
         return { weight: s.weight, reps: s.reps };
       }, (target, left) => ({ ...(target && { target }), ...(left !== null && { left }) })),
@@ -454,11 +501,11 @@ export function validate(data) {
   const a = data.active;
   const active = a ? (need(str(a.name) && date(a.startedAt), '入力中の記録'), {
     editingId: workouts.some(w => w.id === a.editingId) ? a.editingId : null,
-    name: a.name, startedAt: a.startedAt,
+    templateId: str(a.templateId) ? a.templateId : null, name: a.name, startedAt: a.startedAt,
     entries: entriesOf(a, s => {
       need(s && str(s.weight) && str(s.reps), '入力中のセット');
       const done = !!s.done && validWeight(parseNum(s.weight)) && validReps(parseNum(s.reps));
-      return { weight: s.weight, reps: s.reps, done };
+      return { weight: s.weight, reps: s.reps, done, auto: !!s.auto };
     }, (target, left, e) => ({ target, left, skipped: !!e.skipped })),
   }) : null;
 
@@ -472,5 +519,5 @@ export function validate(data) {
   const program = { start: isDay(start) ? start : null, samplesRemoved: true };
   // 例を外すのも一度だけ。あとから同じ内容で作ったメニューは残す
   const kept = data.program?.samplesRemoved ? templates : templates.filter(t => !isOldSample(t));
-  return { version: 1, custom, templates: kept, workouts, active, steps, lastExportAt, program };
+  return { version: 1, custom, templates: kept, workouts, active, steps, lastExportAt, program, keepAwake: !!data.keepAwake };
 }
