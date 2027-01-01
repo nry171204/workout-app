@@ -10,6 +10,8 @@
 ## 構成
 - `store.js`: データの形、前回記録の検索、入力の検査（画面に触れない。テスト対象）
 - `app.js`: 画面と操作
+- `styles.css`: 見た目。色は冒頭の変数だけで決める（明・暗の2組）
+- `fonts/`: 数字用の書体 Barlow Semi Condensed（SIL OFL 1.1）
 - `sw.js`: オフライン用の保存
 - `scripts/stamp.mjs`: `sw.js` の VERSION を更新
 

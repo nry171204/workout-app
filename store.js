@@ -188,6 +188,46 @@ export const isExerciseUsed = (state, id) =>
 export const formatSet = ({ weight, reps }, bw) =>
   bw ? `${weight ? `+${weight}kg` : '自重'}×${reps}` : `${weight}kg×${reps}`;
 
+/** 同じ重量が続くセットは回数だけを並べる。例: 60kg×10・8　65kg×5 */
+export function formatSets(sets, bw) {
+  const groups = [];
+  sets.forEach((s, i) => {
+    if (i && sets[i - 1].weight === s.weight) groups[groups.length - 1] += `・${s.reps}`;
+    else groups.push(formatSet(s, bw));
+  });
+  return groups.join('　');
+}
+
+/** 次にやるセット。指定した種目に残りがあれば優先し、なければ上から順に探す。 */
+export function nextSet(active, exerciseId) {
+  const ordered = [...active.entries].sort((a, b) => (b.exerciseId === exerciseId) - (a.exerciseId === exerciseId));
+  const entry = ordered.find(e => e.sets.some(s => !s.done));
+  return entry ? { entry, index: entry.sets.findIndex(s => !s.done) } : null;
+}
+
+const localDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+export const daysAgo = (iso, now = new Date()) =>
+  Math.round((localDay(now) - localDay(new Date(iso))) / 86400000);
+
+/** 月曜始まりの今週7日分。 */
+export function weekDays(state, now = new Date()) {
+  const today = localDay(now);
+  const trained = new Set(state.workouts.map(w => +localDay(new Date(w.startedAt))));
+  return Array.from({ length: 7 }, (_, i) => {
+    const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (today.getDay() + 6) % 7 + i);
+    return { date, done: trained.has(+date), today: +date === +today };
+  });
+}
+
+export const lastDone = (state, name) => state.workouts.find(w => w.name === name)?.startedAt ?? null;
+
+/** 行ったことのあるメニューが2つ以上あるとき、最も間が空いたもの。 */
+export function longestAgo(state) {
+  const tried = state.templates.filter(t => lastDone(state, t.name));
+  if (tried.length < 2) return null;
+  return tried.reduce((a, b) => (lastDone(state, b.name) < lastDone(state, a.name) ? b : a));
+}
+
 /** 保存データ・バックアップの検査。壊れていれば例外を投げ、中途半端には読み込まない。 */
 export function validate(data) {
   const need = (ok, what) => { if (!ok) throw new Error(`データの形式が正しくありません（${what}）`); };

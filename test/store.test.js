@@ -141,6 +141,47 @@ test('初版のデータも読める。刻みの不正な値は既定に戻す',
   assert.equal(t.lastExportAt, null);
 });
 
+test('履歴の表記: 同じ重量は回数だけ並べる', () => {
+  const sets = [[60, 10], [60, 8], [65, 5], [60, 8]].map(([weight, reps]) => ({ weight, reps }));
+  assert.equal(S.formatSets(sets, false), '60kg×10・8　65kg×5　60kg×8');
+  assert.equal(S.formatSets([{ weight: 0, reps: 8 }, { weight: 5, reps: 6 }], true), '自重×8　+5kg×6');
+});
+
+test('次のセット: 開いている種目を優先し、終わっていれば上から探す', () => {
+  const s = S.initialState();
+  S.startWorkout(s, s.templates[0]);
+  const at = id => { const n = S.nextSet(s.active, id); return n && [n.entry.exerciseId, n.index]; };
+  assert.deepEqual(at('pushdown'), ['pushdown', 0]);
+  s.active.entries[2].sets.forEach(x => { x.done = true; });
+  s.active.entries[0].sets[0].done = true;
+  assert.deepEqual(at('pushdown'), ['bench', 1]);
+  s.active.entries.forEach(e => e.sets.forEach(x => { x.done = true; }));
+  assert.equal(at(null), null);
+});
+
+test('今週は月曜始まり。日曜は前の週に含める', () => {
+  const s = S.initialState();
+  s.workouts = [workout('a', new Date(2027, 0, 4, 9).toISOString(), 'bench', [60, 10])];
+  const sunday = S.weekDays(s, new Date(2027, 0, 10, 23));
+  assert.deepEqual(sunday.map(d => d.date.getDate()), [4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(sunday.map(d => d.done), [true, false, false, false, false, false, false]);
+  assert.equal(sunday[6].today, true);
+  assert.ok(S.weekDays(s, new Date(2027, 0, 11, 0)).every(d => !d.done));
+});
+
+test('経過日数は時刻でなく日付で数える', () => {
+  assert.equal(S.daysAgo(new Date(2027, 0, 4, 23, 50).toISOString(), new Date(2027, 0, 5, 0, 10)), 1);
+});
+
+test('間が空いたメニューは、行ったことのあるものから選ぶ', () => {
+  const s = S.initialState();
+  const done = (id, day, name) => ({ ...workout(id, `2027-01-0${day}T10:00:00.000Z`, 'bench', [60, 10]), name });
+  s.workouts = [done('b', 5, '胸の日')];
+  assert.equal(S.longestAgo(s), null);
+  s.workouts.push(done('a', 2, '脚の日'));
+  assert.equal(S.longestAgo(s).name, '脚の日');
+});
+
 test('sw.jsのVERSIONが配信ファイルと一致する（違えば npm run stamp）', () => {
   assert.equal(readSw().match(/const VERSION = '(.*?)'/)[1], expectedVersion());
 });
