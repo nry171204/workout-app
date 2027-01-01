@@ -194,13 +194,13 @@ function stepsDown(sets, left, target, step) {
 
 // 初回の重さの目安。本人と決めた値だけを置く。バーの重さはジムで違うため、仮に20kgとする
 const BAR = 20;
-const barOnly = { weight: BAR, label: `${BAR}kg（バーだけ）`, text: `バーが${BAR}kgでなければ、下の重量を直してください。` };
+const barOnly = { weight: BAR, label: `${BAR}kg（バーだけ）`, text: `バーが${BAR}kgでなければ直してください。` };
 const FIRST = {
   bench: barOnly,
   squat: barOnly,
   rdl: barOnly,
-  'incline-db': { weight: 18, label: '18kg', text: 'いまできている重さです。' },
-  bulgarian: { weight: 0, label: '重りなし', text: '最初はダンベルを持たずに行います。' },
+  'incline-db': { weight: 18, label: '18kg', text: 'いまできている重さ。' },
+  bulgarian: { weight: 0, label: '重りなし', text: '最初はダンベルを持たずに。' },
 };
 
 /** 初めて記録する種目の目安。数字の根拠がない種目は、文だけを返す(weightはnull)。 */
@@ -211,8 +211,8 @@ export function firstGuide(state, entry) {
   if (known) return known;
   return {
     weight: null, label: null, text: isDumbbell(ex)
-      ? '12回できて、あと3回はできそうな重さから始めます。'
-      : `${effortText(entry.target.week)}できる余力が残る重さを選んでください。`,
+      ? '12回できて、あと3回はできそうな重さから。'
+      : `${effortText(entry.target.week)}できる余力が残る重さで。`,
   };
 }
 
