@@ -136,6 +136,25 @@ test('書き出しのお知らせは、未書き出しの記録があり30日た
   assert.equal(S.backupDue(s, at('2027-06-01')), false);
 });
 
+test('書き出したあとに直した記録と、書き出しをはさんで終えた記録も、未書き出しとして数える', () => {
+  const later = new Date('2027-03-01T10:00:00.000Z');
+  const edited = { ...S.validate(withHistory()), lastExportAt: '2026-12-26T10:00:00.000Z' };
+  assert.equal(S.backupDue(edited, later), false);
+  S.editWorkout(edited, 'a');
+  S.finishWorkout(edited, new Date('2026-12-27T10:00:00.000Z'));
+  assert.equal(S.backupDue(S.validate(edited), later), true);
+  assert.equal(S.backupDue({ ...edited, lastExportAt: '2026-12-28T10:00:00.000Z' }, later), false);
+
+  const during = S.validate(withHistory());
+  S.startWorkout(during, null, new Date('2026-12-26T09:00:00.000Z'));
+  S.addEntry(during, 'bench');
+  Object.assign(during.active.entries[0].sets[0], { weight: '60', reps: '10', done: true });
+  during.lastExportAt = '2026-12-26T09:30:00.000Z';
+  S.finishWorkout(during, new Date('2026-12-26T10:00:00.000Z'));
+  assert.equal(S.backupDue(during, later), true);
+  assert.equal(S.validate({ ...during, changedAt: 'x' }).changedAt, null);
+});
+
 test('初版のデータも読める。刻みの不正な値は既定に戻す', () => {
   const { steps, lastExportAt, ...old } = withHistory();
   const s = S.validate(old);

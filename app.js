@@ -7,6 +7,7 @@ let tab = 'record';
 let draft = null; // 編集中のメニュー
 let shownDay = ''; // 画面を描いた日。日付が変わったら描き直す
 let updated = false; // 新しい版の準備ができたか
+let exportedAt = null; // 書き出したが、保存できたかをまだ確かめていない日時
 const HISTORY_PAGE = 30;
 let historyCount = HISTORY_PAGE;
 
@@ -51,11 +52,11 @@ function commit(message) {
 
 /** 変更を加え、しばらくの間「元に戻す」を出す。 */
 function commitWithUndo(message, change) {
-  const before = { raw: JSON.stringify(state), tab };
+  const before = { raw: JSON.stringify(state), tab, draft };
   const revert = () => {
     state = JSON.parse(before.raw);
     tab = before.tab;
-    draft = null;
+    if (draft !== before.draft) draft = null; // 関係のない編集中のメニューは残す
     resetSession();
   };
   change();
@@ -104,7 +105,7 @@ const header = (title, ...rest) => h('header', { className: 'top' }, h('h1', nul
 
 let toastTimer;
 function toast(text, action) {
-  $('toast').replaceChildren(h('span', { className: 'grow' }, text), ...(action ? [button(...action)] : []));
+  $('toast').replaceChildren(h('span', { className: 'grow' }, text), ...(action ? [button(action[0], once(action[1]))] : []));
   $('toast').classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(hideToast, action ? 8000 : 4000);
@@ -184,7 +185,7 @@ function recordView() {
   return [
     header('今日のトレーニング', weekStrip()),
     updateNotice(),
-    S.backupDue(state) && h('section', { className: 'card notice' },
+    exportCheck() || S.backupDue(state) && h('section', { className: 'card notice' },
       h('h2', null, `記録を${S.BACKUP_DAYS}日以上書き出していません`),
       h('p', { className: 'sub' }, '端末の故障や機種変更に備えて、ファイルに保存してください。'),
       button('書き出す', exportData, 'main')),
@@ -321,7 +322,7 @@ function leftButtons(entry, onPick) {
     })));
 }
 
-// 画面下のボタンは同じ場所で役割が変わるので、二度押しで次の操作まで進めない
+// 画面下のボタンは同じ場所で役割が変わるので、二度押しで次の操作まで進めない。終了した直後に重なる「元に戻す」も同じ
 const once = run => (...args) => {
   const { timeStamp } = args.at(-1);
   if (timeStamp - dockedAt < 500) return;
@@ -343,7 +344,7 @@ function renderDock() {
       h('div', { className: 'where' }, exName(asked.exerciseId)),
       h('div', { className: 'row' },
         h('strong', { className: 'grow' }, 'あと何回できた？'),
-        button('答えない', () => { asked.skipped = true; advance(asked); }, 'skip')),
+        button('答えない', once(() => { asked.skipped = true; advance(asked); }), 'skip')),
       leftButtons(asked, once(n => advance(asked, setLeft(asked, n)))));
     return;
   }
@@ -351,7 +352,7 @@ function renderDock() {
   if (!next) {
     dock.replaceChildren(h('div', { className: 'row' },
       h('strong', { className: 'grow' }, '全セット完了'),
-      button(state.active.editingId ? '保存' : '終了', finish, 'do', { id: 'dock-end', 'aria-label': state.active.editingId ? '記録を保存する' : 'トレーニングを終了する' })));
+      button(state.active.editingId ? '保存' : '終了', once(finish), 'do', { id: 'dock-end', 'aria-label': state.active.editingId ? '記録を保存する' : 'トレーニングを終了する' })));
     return;
   }
   const { entry, index } = next;
@@ -369,7 +370,7 @@ function renderDock() {
       title,
       h('div', { className: 'row' },
         h('strong', { className: 'grow' }, `${ex.bw && !r.weight ? '自重' : kg(r.weight)}は何回？`),
-        button('ほかの回数', () => focusField(entry, index, 'reps'), 'skip')),
+        button('ほかの回数', once(() => focusField(entry, index, 'reps')), 'skip')),
       h('div', { className: 'left', role: 'group', 'aria-label': `${where}の回数` }, choices.map(n =>
         button(String(n), once(() => { S.typeInto(set, 'reps', String(n)); completeSet(entry, index); }), 'num', { 'aria-label': `${n}回で完了` }))));
     return;
@@ -378,7 +379,7 @@ function renderDock() {
     h('div', { className: 'grow' },
       r.error ? h('strong', null, r.field === 'weight' ? '重量と回数を入力' : `${kg(r.weight)}・回数を入力`)
         : h('div', { className: 'value' }, h('strong', { className: 'num' }, S.formatSet(r, ex.bw).replace('×', ' × ')),
-          choices && button('回数を変える', () => { picking = set; renderDock(); }, 'alter'))),
+          choices && button('回数を変える', once(() => { picking = set; renderDock(); }), 'alter'))),
     button(r.error ? '入力' : [icon('check'), '完了'], once(() => completeSet(entry, index)), 'do', { id: 'dock-do', 'aria-label': `${r.error ? '入力' : '完了'}: ${where}` })));
 }
 
@@ -668,16 +669,23 @@ function historyView() {
 /* ---------- 設定 ---------- */
 
 function exportData() {
-  const d = new Date();
-  state.lastExportAt = d.toISOString();
-  const stamp = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
-  const file = new File([JSON.stringify(state, null, 2)], `workout-${stamp}.json`, { type: 'application/json' });
+  const now = new Date();
+  exportedAt = now.toISOString();
+  const file = new File([JSON.stringify({ ...state, lastExportAt: exportedAt }, null, 2)], `workout-${S.dayText(now)}.json`, { type: 'application/json' });
   const url = URL.createObjectURL(file);
   h('a', { href: url, download: file.name }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
-  // 保存画面で取り消されたかどうかはアプリから分からないので、利用者に確認を促す
-  commit('ファイルが保存されたか確認してください');
+  render();
+  toast('ファイルが保存されたか確認してください');
 }
+
+/** 保存画面で取り消されたかどうかはアプリから分からないので、利用者の答えを待って書き出し済みにする。 */
+const exportCheck = () => exportedAt && h('section', { className: 'card notice' },
+  h('h2', null, 'ファイルを保存できましたか？'),
+  h('p', { className: 'sub' }, '「保存できた」を押すまで、書き出し済みにはなりません。'),
+  h('div', { className: 'row' },
+    button('保存できた', () => { state.lastExportAt = exportedAt; exportedAt = null; commit('書き出し済みにしました'); }, 'main'),
+    button('できなかった', () => { exportedAt = null; hideToast(); render(); })));
 
 async function importData(e) {
   const file = e.target.files[0];
@@ -693,6 +701,7 @@ async function importData(e) {
   commitWithUndo('バックアップを読み込みました', () => {
     state = { ...next, lastExportAt: new Date().toISOString() }; // 読み込んだ内容はファイルに残っている
     draft = null;
+    exportedAt = null;
     resetSession();
   });
 }
@@ -703,6 +712,7 @@ function settingsView() {
   return [
     header('設定'),
     updateNotice(),
+    exportCheck(),
     h('section', { className: 'card' },
       h('h2', null, 'バックアップ'),
       h('p', { className: 'sub' }, '記録はこの端末のブラウザにだけ保存されます。機種変更やブラウザのデータ削除で消えるため、定期的に書き出してください。'),
@@ -738,7 +748,7 @@ function settingsView() {
           button('削除', () => {
             if (S.isExerciseUsed(state, ex.id) || draft?.items.some(i => i.exerciseId === ex.id)) return toast('記録かメニューで使っているため削除できません');
             if (!confirm(`「${ex.name}」を削除しますか？`)) return;
-            state.custom = state.custom.filter(x => x !== ex); delete state.steps[ex.id]; commit();
+            commitWithUndo('種目を削除しました', () => { state.custom = state.custom.filter(x => x !== ex); delete state.steps[ex.id]; });
           }, 'plain danger', { 'aria-label': `${ex.name}を削除` }))))
         : h('p', { className: 'sub' }, '種目を選ぶ画面で追加した種目が、ここに表示されます。')),
   ];

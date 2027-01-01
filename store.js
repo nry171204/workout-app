@@ -166,6 +166,7 @@ export function initialState() {
     active: null,
     steps: {}, // 種目ごとの重量の刻み。未設定ならDEFAULT_STEP
     lastExportAt: null,
+    changedAt: null, // 記録を最後に保存・修正した日時
     keepAwake: false, // 記録中に画面を消さない
     // start: 4日メニューの開始日（YYYY-MM-DD）。program自体がなければ、メニューを未追加の旧データ
     // samplesRemoved: 初版の例を外し終えたか
@@ -279,7 +280,8 @@ export function shiftWeights(entry, prev, delta) {
 export function backupDue(state, now = new Date()) {
   const [newest] = state.workouts;
   const last = state.lastExportAt;
-  if (!newest || (last && newest.startedAt <= last)) return false;
+  // 過去の記録の修正も未書き出しとして数える。changedAtのない旧データは、最新の記録の開始日時で判断する
+  if (!newest || (last && (state.changedAt ?? newest.startedAt) <= last)) return false;
   return now - new Date(last ?? state.workouts.at(-1).startedAt) >= BACKUP_DAYS * 86400000;
 }
 
@@ -321,7 +323,7 @@ export const countSets = active => {
 };
 
 /** ✓の付いたセットだけを履歴に残す。1つもなければ何もせずfalse。 */
-export function finishWorkout(state) {
+export function finishWorkout(state, now = new Date()) {
   const a = state.active;
   const entries = a.entries
     .map(e => ({
@@ -336,6 +338,7 @@ export function finishWorkout(state) {
   const workout = { id: a.editingId ?? uid(), ...(a.templateId && { templateId: a.templateId }), name: a.name, startedAt: a.startedAt, entries };
   state.workouts = [...state.workouts.filter(w => w.id !== workout.id), workout]
     .sort((x, y) => (x.startedAt < y.startedAt ? 1 : -1));
+  state.changedAt = now.toISOString();
   state.active = null;
   return true;
 }
@@ -513,11 +516,12 @@ export function validate(data) {
   const steps = Object.fromEntries(
     Object.entries(data.steps ?? {}).filter(([id, step]) => known.has(id) && STEPS.includes(step)));
   const lastExportAt = date(data.lastExportAt) ? data.lastExportAt : null;
+  const changedAt = date(data.changedAt) ? data.changedAt : null;
   // 4日メニューを入れる前のデータには、一度だけ先頭に足す。消したあとに戻ってこないよう、有無はprogramで判断する
   if (!data.program) templates.unshift(...programTemplates(custom));
   const start = data.program?.start;
   const program = { start: isDay(start) ? start : null, samplesRemoved: true };
   // 例を外すのも一度だけ。あとから同じ内容で作ったメニューは残す
   const kept = data.program?.samplesRemoved ? templates : templates.filter(t => !isOldSample(t));
-  return { version: 1, custom, templates: kept, workouts, active, steps, lastExportAt, program, keepAwake: !!data.keepAwake };
+  return { version: 1, custom, templates: kept, workouts, active, steps, lastExportAt, changedAt, program, keepAwake: !!data.keepAwake };
 }
